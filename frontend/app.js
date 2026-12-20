@@ -1,0 +1,1222 @@
+/* AUREUS Signal Intelligence Dashboard - Frontend Logic */
+
+const DEFAULT_WATCHLIST = ["GOLD", "BTCUSDT", "ETHUSDT", "SOLUSDT"];
+
+const state = {
+  asset: "GOLD",
+  exchange: "binance",
+  market: "futures",
+  mode: "swing",
+  timeframe: "4h",
+  selectedPlanKey: "primary",
+  calcSide: "SELL",
+  newsFilter: "ALL",
+  watchlist: loadWatchlist(),
+  data: null,
+  customEval: null,
+};
+window.state = state;
+
+let chart = null;
+let candleSeries = null;
+let ema20Series = null;
+let ema50Series = null;
+let ema200Series = null;
+let vwapSeries = null;
+let patternShapeSeries = [];
+let projectedPathSeries = null;
+let activePriceLines = [];
+let binanceWs = null;
+let lastCandle = null;
+let prevSpotGold = null;
+let prevBinanceLive = null;
+let prevBybitLive = null;
+let liveSpotGoldPrice = null;
+
+function loadWatchlist() {
+  try {
+    const saved = JSON.parse(localStorage.getItem("aureus_watchlist") || "null");
+    if (Array.isArray(saved) && saved.length > 0) return saved;
+  } catch (_) {}
+  return [...DEFAULT_WATCHLIST];
+}
+
+function saveWatchlist() {
+  localStorage.setItem("aureus_watchlist", JSON.stringify(state.watchlist));
+}
+
+function fmtPrice(val, decimals = 2) {
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return "--";
+  return Number(val).toLocaleString("en-US", {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  });
+}
+
+function fmtCompactUsd(val) {
+  if (val === null || val === undefined) return "--";
+  const n = Number(val);
+  if (n >= 1e9) return `$${(n / 1e9).toFixed(2)}B`;
+  if (n >= 1e6) return `$${(n / 1e6).toFixed(1)}M`;
+  if (n >= 1e3) return `$${(n / 1e3).toFixed(1)}K`;
+  return `$${n.toFixed(0)}`;
+}
+
+function fmtFunding(val) {
+  if (val === null || val === undefined) return "N/A";
+  const pct = Number(val) * 100;
+  return `${pct >= 0 ? "+" : ""}${pct.toFixed(4)}%`;
+}
+
+function flashEl(el, newVal, prevVal) {
+  if (!el || prevVal === null || prevVal === undefined || newVal === prevVal) return;
+  el.classList.remove("flash-up", "flash-down");
+  void el.offsetWidth;
+  el.classList.add(newVal > prevVal ? "flash-up" : "flash-down");
+  setTimeout(() => el.classList.remove("flash-up", "flash-down"), 650);
+}
+
+function updateLiveGauge(livePrice) {
+  const a = state.data?.analysis;
+  if (!a || a.error || !livePrice) return;
+  const dec = a.price_decimals ?? 2;
+  const s1 = a.support_resistance?.supports?.[0]?.price;
+  const r1 = a.support_resistance?.resistances?.[0]?.price;
+  const plan = a.plans?.[state.selectedPlanKey];
+  if (!s1 || !r1 || r1 <= s1) return;
+
+  const pct = Math.max(0, Math.min(100, ((livePrice - s1) / (r1 - s1)) * 100));
+  document.getElementById("gaugeFill").style.width = `${pct.toFixed(1)}%`;
+  document.getElementById("gaugeMarker").style.left = `${pct.toFixed(1)}%`;
+  document.getElementById("gaugeS1").textContent = `S1: $${fmtPrice(s1, dec)}`;
+  document.getElementById("gaugeNow").textContent = `NOW: $${fmtPrice(livePrice, dec)}`;
+  document.getElementById("gaugeR1").textContent = `R1: $${fmtPrice(r1, dec)}`;
+
+  const distEl = document.getElementById("gaugeDistance");
+  if (plan && plan.entry_zone) {
+    const [zLow, zHigh] = plan.entry_zone;
+    if (livePrice >= zLow && livePrice <= zHigh) {
+      distEl.textContent = `IN ${plan.side} ENTRY ZONE!`;
+      distEl.style.color = plan.side === "SELL" ? "#ef4444" : "#10b981";
+    } else {
+      const target = plan.entry_mid;
+      const diff = target - livePrice;
+      const diffPct = (diff / livePrice) * 100;
+      const sign = diff >= 0 ? "+" : "";
+      distEl.textContent = `${sign}$${fmtPrice(diff, dec)} (${sign}${diffPct.toFixed(2)}%) to ${plan.side} Zone`;
+      distEl.style.color = "#f5b942";
+    }
+  }
+}
+
+function updateLiveBanner(spotGold, tickers, serverTimeUtc) {
+  const isGold = state.asset === "GOLD";
+  const dec = state.data?.analysis?.price_decimals ?? 2;
+
+  if (serverTimeUtc) {
+    document.getElementById("liveTickClock").textContent = serverTimeUtc;
+  }
+
+  // 1. Live Spot Gold (XAU/USD)
+  if (spotGold && spotGold.available && spotGold.price) {
+    const p = Number(spotGold.price);
+    const spotEl = document.getElementById("liveSpotGoldPrice");
+    spotEl.textContent = `$${fmtPrice(p, 2)}`;
+    flashEl(spotEl, p, prevSpotGold);
+    if (prevSpotGold !== null && p !== prevSpotGold) {
+      const diff = p - prevSpotGold;
+      const dEl = document.getElementById("liveSpotDelta");
+      dEl.textContent = `${diff >= 0 ? "▲ +" : "▼ "}${diff.toFixed(2)}`;
+      dEl.className = `live-tick-delta mono ${diff >= 0 ? "text-green" : "text-red"}`;
+    }
+    prevSpotGold = p;
+    liveSpotGoldPrice = p;
+
+    const mktEl = document.getElementById("forexMarketStatus");
+    const isOpen = spotGold.forex_market_status === "OPEN";
+    mktEl.textContent = spotGold.forex_market_status || "LIVE";
+    mktEl.className = `market-status-pill ${isOpen ? "open" : "closed"}`;
+
+    if (spotGold.bid && spotGold.ask) {
+      document.getElementById("liveBidAsk").textContent =
+        `Bid: $${fmtPrice(spotGold.bid, 2)} · Ask: $${fmtPrice(spotGold.ask, 2)} · Spread: $${fmtPrice(spotGold.spread, 2)} (${spotGold.source})`;
+    } else {
+      document.getElementById("liveBidAsk").textContent = `Source: ${spotGold.source} · Updated ${spotGold.updated_at}`;
+    }
+  }
+
+  // 2. Binance Live Chip
+  const bTick = (state.market === "futures" && tickers?.binance_futures)
+    ? tickers.binance_futures
+    : (tickers?.binance_spot || tickers?.binance_futures);
+  if (bTick && bTick.last) {
+    document.getElementById("liveBinanceSym").textContent = bTick.symbol || "PAXG/USDT";
+    const bEl = document.getElementById("liveBinancePrice");
+    bEl.textContent = `$${fmtPrice(bTick.last, dec)}`;
+    flashEl(bEl, bTick.last, prevBinanceLive);
+    prevBinanceLive = bTick.last;
+    if (isGold && liveSpotGoldPrice) {
+      const diff = bTick.last - liveSpotGoldPrice;
+      document.getElementById("liveBinanceDiff").textContent = `vs XAU/USD: ${diff >= 0 ? "+" : ""}$${diff.toFixed(2)}`;
+    } else {
+      document.getElementById("liveBinanceDiff").textContent = `24h: ${bTick.change24h_pct >= 0 ? "+" : ""}${bTick.change24h_pct}%`;
+    }
+  }
+
+  // 3. Bybit Live Chip
+  const byTick = isGold
+    ? (tickers?.bybit_xaut_futures || tickers?.bybit_futures || tickers?.bybit_spot)
+    : (tickers?.bybit_futures || tickers?.bybit_spot);
+  if (byTick && byTick.last) {
+    document.getElementById("liveBybitSym").textContent = byTick.symbol || "XAUT/USDT";
+    const byEl = document.getElementById("liveBybitPrice");
+    byEl.textContent = `$${fmtPrice(byTick.last, dec)}`;
+    flashEl(byEl, byTick.last, prevBybitLive);
+    prevBybitLive = byTick.last;
+    if (isGold && liveSpotGoldPrice) {
+      const diff = byTick.last - liveSpotGoldPrice;
+      document.getElementById("liveBybitDiff").textContent = `vs XAU/USD: ${diff >= 0 ? "+" : ""}$${diff.toFixed(2)}`;
+    } else {
+      document.getElementById("liveBybitDiff").textContent = `24h: ${byTick.change24h_pct >= 0 ? "+" : ""}${byTick.change24h_pct}%`;
+    }
+  }
+
+  // 4. COMEX Futures Benchmark Chip
+  const gf = state.data?.macro?.gold_fiat;
+  if (gf && gf.available) {
+    document.getElementById("liveComexPrice").textContent = `$${fmtPrice(gf.price, 2)}`;
+    if (liveSpotGoldPrice) {
+      const basis = gf.price - liveSpotGoldPrice;
+      document.getElementById("liveComexDiff").textContent = `Basis vs Spot: ${basis >= 0 ? "+" : ""}$${basis.toFixed(2)}`;
+    } else {
+      document.getElementById("liveComexDiff").textContent = `As of ${gf.as_of}`;
+    }
+  }
+
+  // Sync live price to Gauge if not driven by active Binance WS
+  if (state.exchange === "gold_fiat" && liveSpotGoldPrice) {
+    updateLiveGauge(liveSpotGoldPrice);
+  } else if ((state.exchange === "bybit" || state.exchange === "bybit_xaut") && byTick?.last) {
+    document.getElementById("chartLivePrice").textContent = `$${fmtPrice(byTick.last, dec)}`;
+    document.getElementById("srCurrentPrice").textContent = `$${fmtPrice(byTick.last, dec)}`;
+    updateLiveGauge(byTick.last);
+  } else if (bTick?.last) {
+    updateLiveGauge(bTick.last);
+  }
+}
+
+function connectBinanceWebSocket() {
+  if (binanceWs) {
+    try { binanceWs.close(); } catch (_) {}
+    binanceWs = null;
+  }
+  const sym = (state.asset === "GOLD" ? "PAXGUSDT" : state.asset).toLowerCase();
+  const wsUrl = state.market === "futures"
+    ? `wss://fstream.binance.com/ws/${sym}@aggTrade`
+    : `wss://stream.binance.com:9443/ws/${sym}@aggTrade`;
+
+  const wsTag = document.getElementById("binanceWsTag");
+  wsTag.textContent = "CONNECTING";
+
+  try {
+    binanceWs = new WebSocket(wsUrl);
+    binanceWs.onopen = () => {
+      wsTag.textContent = "LIVE WS";
+      wsTag.className = "ws-tag";
+    };
+    binanceWs.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(evt.data);
+        const price = parseFloat(msg.p);
+        if (!price || Number.isNaN(price)) return;
+        const dec = state.data?.analysis?.price_decimals ?? 2;
+
+        // Update Binance Live Chip
+        const bEl = document.getElementById("liveBinancePrice");
+        bEl.textContent = `$${fmtPrice(price, dec)}`;
+        flashEl(bEl, price, prevBinanceLive);
+
+        // Update Binance KPI Card too
+        const kpiB = document.getElementById("kpiBinancePrice");
+        if (kpiB) kpiB.textContent = `$${fmtPrice(price, dec)}`;
+
+        if (state.asset === "GOLD" && liveSpotGoldPrice) {
+          const diff = price - liveSpotGoldPrice;
+          document.getElementById("liveBinanceDiff").textContent = `vs XAU/USD: ${diff >= 0 ? "+" : ""}$${diff.toFixed(2)}`;
+        }
+
+        // If user is viewing Binance chart, update live price pill & latest candle in real time!
+        if (state.exchange === "binance") {
+          const chartPill = document.getElementById("chartLivePrice");
+          chartPill.textContent = `$${fmtPrice(price, dec)}`;
+          flashEl(chartPill, price, prevBinanceLive);
+          document.getElementById("srCurrentPrice").textContent = `$${fmtPrice(price, dec)}`;
+          updateLiveGauge(price);
+
+          if (lastCandle && candleSeries) {
+            lastCandle = {
+              ...lastCandle,
+              high: Math.max(lastCandle.high, price),
+              low: Math.min(lastCandle.low, price),
+              close: price,
+            };
+            candleSeries.update(lastCandle);
+          }
+        }
+        // Feed tick-by-tick WebSocket price directly into TP Alert Engine too!
+        if (window.AureusAlerts) {
+          window.AureusAlerts.evaluatePrice(state.asset, price);
+        }
+        prevBinanceLive = price;
+      } catch (_) {}
+    };
+    binanceWs.onerror = () => {
+      wsTag.textContent = "POLL";
+      wsTag.className = "ws-tag live-poll";
+    };
+    binanceWs.onclose = () => {
+      if (wsTag.textContent === "LIVE WS") {
+        wsTag.textContent = "POLL";
+        wsTag.className = "ws-tag live-poll";
+      }
+    };
+  } catch (_) {
+    wsTag.textContent = "POLL";
+    wsTag.className = "ws-tag live-poll";
+  }
+}
+
+async function pollLivePrice() {
+  try {
+    const res = await fetch(`/api/live-price?asset=${encodeURIComponent(state.asset)}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    updateLiveBanner(data.spot_gold, data.tickers, data.server_time_utc);
+  } catch (_) {}
+}
+
+function initChart() {
+  const container = document.getElementById("chartContainer");
+  chart = LightweightCharts.createChart(container, {
+    layout: {
+      background: { type: "solid", color: "#0b111d" },
+      textColor: "#8a9bb5",
+      fontFamily: "JetBrains Mono, monospace",
+      fontSize: 11,
+    },
+    grid: {
+      vertLines: { color: "rgba(30, 42, 64, 0.55)" },
+      horzLines: { color: "rgba(30, 42, 64, 0.55)" },
+    },
+    crosshair: {
+      mode: LightweightCharts.CrosshairMode.Normal,
+    },
+    rightPriceScale: {
+      borderColor: "#1e2a40",
+    },
+    timeScale: {
+      borderColor: "#1e2a40",
+      timeVisible: true,
+      secondsVisible: false,
+    },
+  });
+
+  candleSeries = chart.addCandlestickSeries({
+    upColor: "#10b981",
+    downColor: "#ef4444",
+    borderUpColor: "#10b981",
+    borderDownColor: "#ef4444",
+    wickUpColor: "#10b981",
+    wickDownColor: "#ef4444",
+  });
+
+  ema20Series = chart.addLineSeries({ color: "#f5b942", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
+  ema50Series = chart.addLineSeries({ color: "#38bdf8", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
+  ema200Series = chart.addLineSeries({ color: "#a78bfa", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
+  vwapSeries = chart.addLineSeries({ color: "#22d3ee", lineWidth: 2, lineStyle: LightweightCharts.LineStyle.Dashed, priceLineVisible: false, lastValueVisible: true, title: "VWAP" });
+
+  chart.subscribeCrosshairMove((param) => {
+    const ohlcEl = document.getElementById("chartOhlc");
+    if (!param || !param.time || !param.seriesData) return;
+    const bar = param.seriesData.get(candleSeries);
+    if (!bar) return;
+    const dec = state.data?.analysis?.price_decimals ?? 2;
+    ohlcEl.innerHTML = `O <span class="text-gold">${fmtPrice(bar.open, dec)}</span> &nbsp; H <span class="text-green">${fmtPrice(bar.high, dec)}</span> &nbsp; L <span class="text-red">${fmtPrice(bar.low, dec)}</span> &nbsp; C <span>${fmtPrice(bar.close, dec)}</span>`;
+  });
+
+  const ro = new ResizeObserver(() => {
+    chart.applyOptions({ width: container.clientWidth, height: container.clientHeight });
+  });
+  ro.observe(container);
+}
+
+function clearPatternShapes() {
+  for (const s of patternShapeSeries) {
+    try { chart.removeSeries(s); } catch (_) {}
+  }
+  patternShapeSeries = [];
+  if (projectedPathSeries) {
+    try { chart.removeSeries(projectedPathSeries); } catch (_) {}
+    projectedPathSeries = null;
+  }
+}
+
+function clearPriceLines() {
+  for (const line of activePriceLines) {
+    try { candleSeries.removePriceLine(line); } catch (_) {}
+  }
+  activePriceLines = [];
+}
+
+function addLine(price, color, title, style = LightweightCharts.LineStyle.Dashed, lineWidth = 1) {
+  if (!price || Number.isNaN(Number(price))) return;
+  const line = candleSeries.createPriceLine({
+    price: Number(price),
+    color,
+    lineWidth,
+    lineStyle: style,
+    axisLabelVisible: true,
+    title,
+  });
+  activePriceLines.push(line);
+}
+
+function renderChartOverlays() {
+  if (!state.data || !state.data.analysis || state.data.analysis.error) return;
+  const a = state.data.analysis;
+
+  // Toggle EMAs & VWAP (clean, minimal)
+  const showEmas = document.getElementById("chkEmas").checked;
+  const showVwap = document.getElementById("chkVwap").checked;
+  const showPatterns = document.getElementById("chkPatterns").checked;
+  const showStructure = document.getElementById("chkStructure").checked;
+  const showPath = document.getElementById("chkPath").checked;
+
+  ema20Series.applyOptions({ visible: showEmas });
+  ema50Series.applyOptions({ visible: showEmas });
+  ema200Series.applyOptions({ visible: showEmas });
+  if (vwapSeries) vwapSeries.applyOptions({ visible: showVwap });
+
+  // Clean chart: NO cluttered R1/R2/R3/S1/S2/S3/SL/TP line stack!
+  clearPriceLines();
+  clearPatternShapes();
+
+  const patData = a.patterns || {};
+
+  // 1. Draw Visual Chart Pattern Shapes (Head & Shoulders, Double Top/Bottom, Trendline Channels/Wedges)
+  if (showPatterns && Array.isArray(patData.shapes)) {
+    patData.shapes.forEach((shape) => {
+      if (!shape.points || shape.points.length < 2) return;
+      const lineStyle = shape.style === "dashed"
+        ? LightweightCharts.LineStyle.Dashed
+        : LightweightCharts.LineStyle.Solid;
+      const s = chart.addLineSeries({
+        color: shape.color || "#f59e0b",
+        lineWidth: shape.width || 2,
+        lineStyle,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        crosshairMarkerVisible: false,
+      });
+      // Ensure strictly ascending unique timestamps
+      const uniq = [];
+      let lastT = -1;
+      shape.points.forEach((pt) => {
+        if (pt.time > lastT) {
+          uniq.push(pt);
+          lastT = pt.time;
+        }
+      });
+      if (uniq.length >= 2) {
+        s.setData(uniq);
+        patternShapeSeries.push(s);
+      } else {
+        chart.removeSeries(s);
+      }
+    });
+  }
+
+  // 2. Draw Projected Scenario Path (forward dotted trajectory showing expected move)
+  if (showPath && Array.isArray(patData.projected_path) && patData.projected_path.length >= 2) {
+    const side = a.plans?.primary?.side;
+    projectedPathSeries = chart.addLineSeries({
+      color: side === "BUY" ? "#22c55e" : "#f5b942",
+      lineWidth: 2,
+      lineStyle: LightweightCharts.LineStyle.LargeDashed,
+      priceLineVisible: false,
+      lastValueVisible: true,
+      title: side === "BUY" ? "Bull Path" : "Bear Path",
+    });
+    projectedPathSeries.setData(patData.projected_path);
+  }
+
+  // 3. Draw Smart-Money Structure Markers (HH/LH/HL/LL, BOS, CHoCH, SWEEP, WATCH ENTRY)
+  if (showStructure && Array.isArray(patData.markers)) {
+    candleSeries.setMarkers(patData.markers);
+  } else {
+    candleSeries.setMarkers([]);
+  }
+
+  // 4. Only if user explicitly calculated a Custom Entry, show a single clean MY ENTRY reference line
+  if (state.customEval) {
+    addLine(state.customEval.entry_price, "#fde047", `MY ${state.customEval.side}`, LightweightCharts.LineStyle.Dashed, 1);
+  }
+}
+
+function updateExchangeOptionsForAsset() {
+  const sel = document.getElementById("exchangeSelect");
+  const isGold = state.asset === "GOLD";
+  if (isGold) {
+    sel.innerHTML = `
+      <option value="binance">Binance (PAXG/USDT)</option>
+      <option value="bybit">Bybit (PAXG/USDT)</option>
+      <option value="bybit_xaut">Bybit (XAUT/USDT)</option>
+      <option value="gold_fiat">Gold Fiat (COMEX GC=F)</option>
+    `;
+  } else {
+    sel.innerHTML = `
+      <option value="binance">Binance (${state.asset})</option>
+      <option value="bybit">Bybit (${state.asset})</option>
+    `;
+    if (state.exchange === "bybit_xaut" || state.exchange === "gold_fiat") {
+      state.exchange = "binance";
+    }
+  }
+  sel.value = state.exchange;
+}
+
+function renderWatchlist() {
+  const wrap = document.getElementById("watchlistPills");
+  wrap.innerHTML = "";
+  state.watchlist.forEach((sym) => {
+    const btn = document.createElement("div");
+    btn.className = `coin-pill ${state.asset === sym ? "active" : ""}`;
+    btn.innerHTML = `<span>${sym === "GOLD" ? "GOLD (XAU / PAXG)" : sym}</span>` +
+      (sym !== "GOLD" ? `<span class="remove-x" title="Remove">&times;</span>` : "");
+    btn.addEventListener("click", (e) => {
+      if (e.target.classList.contains("remove-x")) {
+        state.watchlist = state.watchlist.filter((c) => c !== sym);
+        saveWatchlist();
+        if (state.asset === sym) state.asset = "GOLD";
+        updateExchangeOptionsForAsset();
+        renderWatchlist();
+        fetchDashboard();
+        return;
+      }
+      state.asset = sym;
+      // Auto-toggle VWAP checkbox when switching into Intraday Mode
+  const vwapChk = document.getElementById("chkVwap");
+  if (vwapChk) vwapChk.checked = (state.mode === "intraday");
+  state.customEval = null;
+      document.getElementById("customResult").classList.add("hidden");
+      updateExchangeOptionsForAsset();
+      renderWatchlist();
+      fetchDashboard();
+    });
+    wrap.appendChild(btn);
+  });
+}
+
+function renderKpis(payload) {
+  const { tickers, macro, news, analysis } = payload;
+  const dec = analysis?.price_decimals ?? 2;
+
+  // 1. Live Spot Gold (XAU/USD) in KPI Card 1 (clearer than static GC=F)
+  const sg = macro?.spot_gold || {};
+  const gf = macro?.gold_fiat || {};
+  if (sg.available && sg.price) {
+    document.getElementById("kpiFiatPrice").textContent = `$${fmtPrice(sg.price, 2)}`;
+    const gfTag = document.getElementById("kpiFiatTrend");
+    gfTag.textContent = sg.forex_market_status === "OPEN" ? "LIVE SPOT" : "PRE-OPEN";
+    gfTag.className = `tag ${sg.forex_market_status === "OPEN" ? "tag-green" : "tag-gold"}`;
+    document.getElementById("kpiFiatSub").textContent = gf.available
+      ? `COMEX GC=F: $${fmtPrice(gf.price, 2)} (${gf.change_pct >= 0 ? "+" : ""}${gf.change_pct}%)`
+      : `Spot XAU/USD (${sg.source})`;
+  } else {
+    document.getElementById("kpiFiatPrice").textContent = gf.available ? `$${fmtPrice(gf.price, 2)}` : "--";
+    const gfTag = document.getElementById("kpiFiatTrend");
+    gfTag.textContent = gf.available ? `${gf.change_pct >= 0 ? "+" : ""}${gf.change_pct}%` : "N/A";
+    gfTag.className = `tag ${gf.change_pct >= 0 ? "tag-green" : "tag-red"}`;
+    document.getElementById("kpiFiatSub").textContent = gf.available ? `30D: $${fmtPrice(gf.low_30d, 0)}–$${fmtPrice(gf.high_30d, 0)} (${gf.as_of})` : "COMEX Benchmark";
+  }
+
+  // 2. Binance
+  const bSpot = tickers?.binance_spot;
+  const bFut = tickers?.binance_futures;
+  const bMain = state.market === "futures" && bFut ? bFut : (bSpot || bFut);
+  document.getElementById("kpiBinanceTitle").textContent = `Binance ${bMain?.symbol || ""}`;
+  document.getElementById("kpiBinancePrice").textContent = bMain ? `$${fmtPrice(bMain.last, dec)}` : "N/A";
+  const bTag = document.getElementById("kpiBinanceChg");
+  if (bMain && bMain.change24h_pct !== null) {
+    bTag.textContent = `${bMain.change24h_pct >= 0 ? "+" : ""}${bMain.change24h_pct}%`;
+    bTag.className = `tag ${bMain.change24h_pct >= 0 ? "tag-green" : "tag-red"}`;
+  } else {
+    bTag.textContent = "--";
+  }
+  document.getElementById("kpiBinanceSub").textContent = bFut
+    ? `Fund: ${fmtFunding(bFut.funding_rate)} · OI: ${fmtCompactUsd(bFut.open_interest_usd)}`
+    : `24h Vol: ${fmtCompactUsd(bSpot?.turnover24h)}`;
+
+  // 3. Bybit
+  const byFut = state.exchange === "bybit_xaut" && tickers?.bybit_xaut_futures
+    ? tickers.bybit_xaut_futures
+    : (tickers?.bybit_futures || tickers?.bybit_xaut_futures || tickers?.bybit_spot);
+  document.getElementById("kpiBybitTitle").textContent = `Bybit ${byFut?.symbol || ""}`;
+  document.getElementById("kpiBybitPrice").textContent = byFut ? `$${fmtPrice(byFut.last, dec)}` : "N/A";
+  const byTag = document.getElementById("kpiBybitChg");
+  if (byFut && byFut.change24h_pct !== null) {
+    byTag.textContent = `${byFut.change24h_pct >= 0 ? "+" : ""}${byFut.change24h_pct}%`;
+    byTag.className = `tag ${byFut.change24h_pct >= 0 ? "tag-green" : "tag-red"}`;
+  } else {
+    byTag.textContent = "--";
+  }
+  document.getElementById("kpiBybitSub").textContent = byFut?.funding_rate !== null && byFut?.funding_rate !== undefined
+    ? `Fund: ${fmtFunding(byFut.funding_rate)} · OI: ${fmtCompactUsd(byFut.open_interest_usd)}`
+    : `24h Vol: ${fmtCompactUsd(byFut?.turnover24h)}`;
+
+  // 4. DXY
+  const dxy = macro?.dxy || {};
+  document.getElementById("kpiDxyPrice").textContent = dxy.available ? fmtPrice(dxy.price, 2) : "--";
+  const dxyTag = document.getElementById("kpiDxyTrend");
+  dxyTag.textContent = dxy.trend || "--";
+  dxyTag.className = `tag ${dxy.trend === "BULLISH" ? "tag-red" : (dxy.trend === "BEARISH" ? "tag-green" : "tag-gold")}`;
+  document.getElementById("kpiDxySub").textContent = dxy.available
+    ? (dxy.trend === "BULLISH" ? "Strong USD → Bearish Gold" : "Weak USD → Bullish Gold")
+    : "Inverse Gold Driver";
+
+  // 5. US 10Y
+  const tnx = macro?.us10y || {};
+  document.getElementById("kpiTnxPrice").textContent = tnx.available ? `${fmtPrice(tnx.price, 2)}%` : "--";
+  const tnxTag = document.getElementById("kpiTnxTrend");
+  tnxTag.textContent = tnx.available ? (tnx.price >= 4.75 ? "HIGH" : tnx.trend) : "--";
+  tnxTag.className = `tag ${tnx.price >= 4.75 ? "tag-red" : "tag-gold"}`;
+  document.getElementById("kpiTnxSub").textContent = tnx.available ? `30D Range: ${fmtPrice(tnx.low_30d, 2)}%–${fmtPrice(tnx.high_30d, 2)}%` : "Rate Pressure";
+
+  // 6. News Sentiment
+  const ns = news?.sentiment_score ?? 0;
+  document.getElementById("kpiNewsScore").textContent = `${ns >= 0 ? "+" : ""}${ns}`;
+  const nTag = document.getElementById("kpiNewsTag");
+  nTag.textContent = news?.sentiment_label || "NEUTRAL";
+  nTag.className = `tag ${news?.sentiment_label === "BULLISH" ? "tag-green" : (news?.sentiment_label === "BEARISH" ? "tag-red" : "tag-gold")}`;
+  const c = news?.counts || {};
+  document.getElementById("kpiNewsSub").textContent = `${c.bearish || 0} Bear · ${c.bullish || 0} Bull · ${c.high_impact || 0} High-Impact`;
+}
+
+function renderSupportResistance(a) {
+  const dec = a.price_decimals ?? 2;
+  document.getElementById("srCurrentPrice").textContent = `$${fmtPrice(a.current_price, dec)}`;
+
+  const resWrap = document.getElementById("resistanceList");
+  resWrap.innerHTML = (a.support_resistance?.resistances || [])
+    .slice()
+    .reverse()
+    .map((r) => `
+      <div class="sr-row res">
+        <div class="sr-left">
+          <span class="sr-code text-red">${r.code} &middot; ${r.strength}</span>
+          <span class="sr-desc">${r.label}</span>
+        </div>
+        <div class="sr-right">
+          <div class="sr-price mono">$${fmtPrice(r.price, dec)}</div>
+          <div class="sr-zone mono">+${r.distance_pct}% (${fmtPrice(r.zone_low, dec)}–${fmtPrice(r.zone_high, dec)})</div>
+        </div>
+      </div>
+    `).join("");
+
+  const supWrap = document.getElementById("supportList");
+  supWrap.innerHTML = (a.support_resistance?.supports || [])
+    .map((s) => `
+      <div class="sr-row sup">
+        <div class="sr-left">
+          <span class="sr-code text-green">${s.code} &middot; ${s.strength}</span>
+          <span class="sr-desc">${s.label}</span>
+        </div>
+        <div class="sr-right">
+          <div class="sr-price mono">$${fmtPrice(s.price, dec)}</div>
+          <div class="sr-zone mono">-${s.distance_pct}% (${fmtPrice(s.zone_low, dec)}–${fmtPrice(s.zone_high, dec)})</div>
+        </div>
+      </div>
+    `).join("");
+}
+
+function renderProjectedHighs(a) {
+  const dec = a.price_decimals ?? 2;
+  const ph = a.projected_highs || {};
+  const list = [ph.immediate_high, ph.stretch_high, ph.breakout_high].filter(Boolean);
+  document.getElementById("projectedHighCards").innerHTML = list.map((item) => `
+    <div class="high-card">
+      <div class="high-card-top">
+        <span class="high-label">${item.label}</span>
+        <span class="high-price mono">$${fmtPrice(item.price, dec)}</span>
+      </div>
+      <div class="high-note">${item.note}</div>
+    </div>
+  `).join("");
+
+  document.getElementById("reasonList").innerHTML = (a.reasons || [])
+    .map((r) => `<li>${r}</li>`)
+    .join("");
+}
+
+function renderIntradayStrip(a) {
+  const intra = a.intraday || {};
+  const sess = intra.session || {};
+  const dec = a.price_decimals ?? 2;
+  const isIntra = a.mode === "intraday";
+
+  const strip = document.getElementById("intradayStrip");
+  strip.classList.toggle("active-intraday", isIntra);
+
+  const statusPill = document.getElementById("intraModeStatusPill");
+  statusPill.textContent = isIntra ? "INTRADAY ACTIVE (SAME-DAY)" : "SWING ACTIVE (MULTI-DAY)";
+  statusPill.className = `tag ${isIntra ? "tag-cyan" : "tag-gold"}`;
+
+  const quickBtn = document.getElementById("quickIntradayToggleBtn");
+  quickBtn.textContent = isIntra ? "Switch to Swing →" : "Switch to Intraday →";
+
+  document.getElementById("sessionName").textContent = sess.session_name || "--";
+  const qEl = document.getElementById("sessionQuality");
+  qEl.textContent = sess.quality || "--";
+  qEl.className = `tag tag-${sess.quality_tone || "gold"}`;
+  document.getElementById("sessionClocks").textContent = `${sess.utc_time || "--"} · ${sess.pkt_time || "--"}`;
+  document.getElementById("sessionAdvice").textContent = sess.advice || "";
+
+  document.getElementById("intraVwap").textContent = intra.vwap ? `$${fmtPrice(intra.vwap, dec)}` : "--";
+  document.getElementById("intraVwapBias").textContent = intra.vwap_bias || "--";
+  document.getElementById("intraPdh").textContent = intra.pdh ? `$${fmtPrice(intra.pdh, dec)}` : "--";
+  document.getElementById("intraPdl").textContent = intra.pdl ? `$${fmtPrice(intra.pdl, dec)}` : "--";
+
+  if (intra.day_high && intra.day_low) {
+    document.getElementById("intraDayRange").textContent = `$${fmtPrice(intra.day_high, dec)} / $${fmtPrice(intra.day_low, dec)}`;
+  } else {
+    document.getElementById("intraDayRange").textContent = "--";
+  }
+  document.getElementById("intraDayOpen").textContent = intra.day_open ? `Open: $${fmtPrice(intra.day_open, dec)}` : "Open: --";
+
+  if (intra.asia_high && intra.asia_low) {
+    document.getElementById("intraAsiaRange").textContent = `$${fmtPrice(intra.asia_high, dec)} / $${fmtPrice(intra.asia_low, dec)}`;
+  } else {
+    document.getElementById("intraAsiaRange").textContent = "Pending";
+  }
+}
+
+function renderSignalAndPlan(a) {
+  const dec = a.price_decimals ?? 2;
+  const sc = a.scores;
+  const isIntra = a.mode === "intraday";
+  document.getElementById("confidenceBadge").textContent = `CONF ${sc.confidence}%`;
+
+  const modeBadge = document.getElementById("signalModeBadge");
+  modeBadge.textContent = isIntra ? "INTRADAY" : "SWING";
+  modeBadge.className = `tag ${isIntra ? "tag-cyan" : "tag-gold"}`;
+  document.getElementById("calcModeBadge").textContent = isIntra ? "Intraday (Tight SL/TP)" : "Swing (Multi-Day SL/TP)";
+
+  const banner = document.getElementById("biasBanner");
+  banner.className = `bias-banner ${sc.bias}`;
+  document.getElementById("biasTitle").textContent = `${sc.bias} BIAS (${sc.composite >= 0 ? "+" : ""}${sc.composite})`;
+  document.getElementById("biasSub").textContent = sc.action_summary;
+
+  const bd = sc.breakdown;
+  const w = sc.weights || { technical: 0.4, momentum: 0.2, macro_derivatives: 0.2, news_sentiment: 0.2 };
+  const factors = [
+    { name: `${isIntra ? "Intraday Trend/VWAP" : "Technical Trend"} (${Math.round(w.technical * 100)}%)`, val: bd.technical },
+    { name: `Momentum (${Math.round(w.momentum * 100)}%)`, val: bd.momentum },
+    { name: `${a.is_gold ? "Macro DXY/10Y" : "Derivatives/BTC"} (${Math.round(w.macro_derivatives * 100)}%)`, val: bd.macro_derivatives },
+    { name: `Public News (${Math.round(w.news_sentiment * 100)}%)`, val: bd.news_sentiment },
+  ];
+  document.getElementById("factorGrid").innerHTML = factors.map((f) => {
+    const pct = Math.min(100, Math.max(6, Math.abs(f.val)));
+    const color = f.val > 10 ? "#10b981" : (f.val < -10 ? "#ef4444" : "#f5b942");
+    return `
+      <div class="factor-item">
+        <div class="factor-top">
+          <span>${f.name}</span>
+          <span class="mono" style="color:${color}">${f.val >= 0 ? "+" : ""}${f.val}</span>
+        </div>
+        <div class="factor-bar-bg">
+          <div class="factor-bar-fill" style="width:${pct}%; background:${color};"></div>
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  const plan = a.plans?.[state.selectedPlanKey];
+  if (!plan) return;
+  const badge = document.getElementById("planSideBadge");
+  badge.textContent = plan.side;
+  badge.className = `plan-side-badge ${plan.side}`;
+  document.getElementById("planName").textContent = plan.title;
+  document.getElementById("planFit").textContent = plan.market_fit;
+
+  document.getElementById("planEntry").textContent = `$${fmtPrice(plan.entry_zone[0], dec)} – $${fmtPrice(plan.entry_zone[1], dec)}`;
+  document.getElementById("planSl").textContent = `$${fmtPrice(plan.stop_loss, dec)}`;
+  document.getElementById("planTp1").textContent = `$${fmtPrice(plan.tp1, dec)}`;
+  document.getElementById("planTp2").textContent = `$${fmtPrice(plan.tp2, dec)}`;
+  document.getElementById("planTp3").textContent = `$${fmtPrice(plan.tp3, dec)}`;
+  document.getElementById("planRr1").textContent = `${plan.rr_tp1}:1 R:R`;
+  document.getElementById("planRr2").textContent = `${plan.rr_tp2}:1 R:R`;
+  document.getElementById("planRr3").textContent = `${plan.rr_tp3}:1 R:R`;
+  document.getElementById("planTrigger").textContent = plan.trigger;
+  document.getElementById("planInvalidation").textContent = plan.invalidation;
+}
+
+function renderIndicators(a) {
+  const dec = a.price_decimals ?? 2;
+  const ind = a.indicators || {};
+  const isIntra = a.mode === "intraday";
+  document.getElementById("indTfBadge").textContent = isIntra
+    ? `${a.timeframe.toUpperCase()} + 1H (INTRADAY)`
+    : `${a.timeframe.toUpperCase()} + 1D (SWING)`;
+  const rows = isIntra
+    ? [
+        ["Session VWAP", `$${fmtPrice(ind.vwap, dec)}`],
+        ["EMA 9 / EMA 21", `$${fmtPrice(ind.ema9, dec)} / $${fmtPrice(ind.ema21, dec)}`],
+        ["EMA 50 (" + a.timeframe.toUpperCase() + ")", `$${fmtPrice(ind.ema50, dec)}`],
+        ["1H EMA 20 / 50", `$${fmtPrice(ind.h1_ema20, dec)} / $${fmtPrice(ind.h1_ema50, dec)}`],
+        ["RSI (14)", `${ind.rsi14 ?? "--"} (1H: ${ind.h1_rsi14 ?? "--"})`],
+        ["ATR (14)", `$${fmtPrice(ind.atr14, dec)} (1H: $${fmtPrice(ind.h1_atr14, dec)})`],
+        ["MACD Hist", `${ind.macd?.histogram ?? "--"}`],
+        ["BB Upper / Lower", `$${fmtPrice(ind.bollinger?.upper, dec)} / $${fmtPrice(ind.bollinger?.lower, dec)}`],
+        ["Vol vs SMA20", `${ind.volume_ratio ?? "--"}x`],
+        ["Daily EMA 20", `$${fmtPrice(ind.daily_ema20, dec)}`],
+      ]
+    : [
+        ["EMA 20 (" + a.timeframe.toUpperCase() + ")", `$${fmtPrice(ind.ema20, dec)}`],
+        ["EMA 50 (" + a.timeframe.toUpperCase() + ")", `$${fmtPrice(ind.ema50, dec)}`],
+        ["Daily EMA 20", `$${fmtPrice(ind.daily_ema20, dec)}`],
+        ["Daily EMA 50", `$${fmtPrice(ind.daily_ema50, dec)}`],
+        ["Daily EMA 200", `$${fmtPrice(ind.daily_ema200, dec)}`],
+        ["RSI (14)", `${ind.rsi14 ?? "--"} (1D: ${ind.daily_rsi14 ?? "--"})`],
+        ["ATR (14)", `$${fmtPrice(ind.atr14, dec)} (1D: $${fmtPrice(ind.daily_atr14, dec)})`],
+        ["MACD Hist", `${ind.macd?.histogram ?? "--"}`],
+        ["BB Upper / Lower", `$${fmtPrice(ind.bollinger?.upper, dec)} / $${fmtPrice(ind.bollinger?.lower, dec)}`],
+        ["Vol vs SMA20", `${ind.volume_ratio ?? "--"}x`],
+      ];
+  document.getElementById("indicatorGrid").innerHTML = rows.map(([k, v]) => `
+    <div class="ind-box">
+      <span class="ind-lbl">${k}</span>
+      <span class="mono">${v}</span>
+    </div>
+  `).join("");
+}
+
+function renderPatternAndOutlook(a) {
+  // 1. Visual Pattern Proof Bar above Chart
+  const pat = a.patterns?.pattern || {};
+  const dirTag = document.getElementById("patternDirTag");
+  dirTag.textContent = `${pat.direction || a.scores?.bias || "NEUTRAL"} PATTERN`;
+  dirTag.className = `tag ${pat.direction === "BULLISH" ? "tag-green" : (pat.direction === "BEARISH" ? "tag-red" : "tag-gold")}`;
+  document.getElementById("patternName").textContent = pat.name || "Market Structure";
+  document.getElementById("patternSummary").textContent = pat.summary || "";
+
+  // 2. Template-Style Market Outlook Report
+  const rep = a.outlook_report;
+  if (!rep) return;
+  document.getElementById("outlookTitle").textContent = rep.title;
+  document.getElementById("outlookDate").textContent = rep.date_label;
+  document.getElementById("outlookRefNote").textContent = rep.reference_note;
+  document.getElementById("outlookNarrative").textContent = rep.narrative;
+  document.getElementById("outlookBearish").textContent = rep.bearish_scenario;
+  document.getElementById("outlookBullish").textContent = rep.bullish_scenario;
+  document.getElementById("outlookPreferred").textContent = rep.preferred_approach;
+
+  document.getElementById("outlookZonesGrid").innerHTML = (rep.key_zones || []).map((z) => `
+    <div class="ozone-item ${z.tone}">
+      <span class="ozone-range mono ${z.tone === "red" ? "text-red" : "text-green"}">${z.range}</span>
+      <span class="ozone-role">${z.role}</span>
+    </div>
+  `).join("");
+
+  const ptp = rep.post_tp_plan || {};
+  document.getElementById("postTpSteps").innerHTML = `
+    <div class="ptp-step"><strong>STEP 1 · TP1 HIT</strong>${ptp.tp1_action || ""}</div>
+    <div class="ptp-step"><strong>STEP 2 · TP2 HIT</strong>${ptp.tp2_action || ""}</div>
+    <div class="ptp-step full-span"><strong>STEP 3 · ALL TPs (TP3) HIT — CYCLE COMPLETE</strong>${ptp.tp3_complete || ""}</div>
+    <div class="ptp-step"><strong>NEXT WAVE · CONTINUATION</strong>${ptp.next_wave_continuation || ""}</div>
+    <div class="ptp-step"><strong>NEXT WAVE · REVERSAL</strong>${ptp.next_wave_reversal || ""}</div>
+  `;
+}
+
+function renderNews(news) {
+  const cats = news?.top_catalysts || [];
+  document.getElementById("catalystTags").innerHTML = cats.length
+    ? cats.map((c) => `<span class="cat-chip">${c}</span>`).join("")
+    : `<span class="cat-chip">LIVE MACRO FEED</span>`;
+
+  // Render Forex Factory Economic Calendar
+  const ffWrap = document.getElementById("ffCalendarList");
+  const ffEvents = news?.forexfactory_calendar || [];
+  if (!ffEvents.length) {
+    ffWrap.innerHTML = `<div class="ff-ev Low"><div class="ff-ev-title">Forex Factory calendar refreshing...</div><div class="ff-ev-meta">Cached every 10 minutes to respect Forex Factory limits.</div></div>`;
+  } else {
+    ffWrap.innerHTML = ffEvents.map((ev) => {
+      const impTag = ev.impact === "High" ? "tag-red" : (ev.impact === "Medium" ? "tag-gold" : "");
+      return `
+        <div class="ff-ev ${ev.impact}">
+          <div class="ff-ev-top">
+            <span class="mono">${ev.country} &middot; ${ev.date_pkt}</span>
+            <span class="tag ${impTag}">${ev.impact.toUpperCase()}</span>
+          </div>
+          <div class="ff-ev-title">${ev.title}</div>
+          <div class="ff-ev-meta mono">Forecast: ${ev.forecast} &middot; Prev: ${ev.previous}</div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  let articles = news?.articles || [];
+  if (state.newsFilter === "FF") articles = articles.filter((a) => (a.source || "").toLowerCase().includes("forex factory"));
+  else if (state.newsFilter === "BEARISH") articles = articles.filter((a) => a.sentiment === "BEARISH");
+  else if (state.newsFilter === "BULLISH") articles = articles.filter((a) => a.sentiment === "BULLISH");
+  else if (state.newsFilter === "IMPACT") articles = articles.filter((a) => a.high_impact);
+
+  const wrap = document.getElementById("newsList");
+  if (!articles.length) {
+    wrap.innerHTML = `<div class="news-item"><div class="news-top">No matching headlines for this filter right now.</div></div>`;
+    return;
+  }
+  wrap.innerHTML = articles.map((art) => {
+    const tagCls = art.sentiment === "BULLISH" ? "tag-green" : (art.sentiment === "BEARISH" ? "tag-red" : "tag-gold");
+    const isFF = (art.source || "").toLowerCase().includes("forex factory");
+    return `
+      <div class="news-item">
+        <div class="news-top">
+          <span>${isFF ? `<strong class="text-gold">Forex Factory</strong>` : art.source} &middot; ${art.published || "Recent"}</span>
+          <div class="news-badges">
+            ${art.high_impact ? `<span class="tag tag-gold">HIGH IMPACT</span>` : ""}
+            <span class="tag ${tagCls}">${art.sentiment}</span>
+          </div>
+        </div>
+        <a class="news-title" href="${art.link}" target="_blank" rel="noopener noreferrer">${art.title}</a>
+      </div>
+    `;
+  }).join("");
+}
+
+function renderCustomResult(ev) {
+  const dec = state.data?.analysis?.price_decimals ?? 2;
+  const wrap = document.getElementById("customResult");
+  wrap.classList.remove("hidden");
+  const ps = ev.position_sizing;
+
+  const warnHtml = ev.warnings && ev.warnings.length
+    ? `<div class="warn-box">${ev.warnings.map((w) => `<div>&#9888; ${w}</div>`).join("")}</div>`
+    : "";
+
+  wrap.innerHTML = `
+    <div class="grade-row">
+      <span class="plan-side-badge ${ev.side}">${ev.side} @ $${fmtPrice(ev.entry_price, dec)}</span>
+      <span class="grade-pill">${ev.grade}</span>
+    </div>
+    <div class="levels-grid">
+      <div class="level-box sl">
+        <div class="lvl-lbl">STOP-LOSS (SL) <span>-${ev.sl_distance_pct}%</span></div>
+        <div class="lvl-val mono">$${fmtPrice(ev.stop_loss, dec)}</div>
+      </div>
+      <div class="level-box tp">
+        <div class="lvl-lbl">TP 1 <span class="rr">${ev.rr_tp1}:1 (+$${ps.profit_at_tp1_usd})</span></div>
+        <div class="lvl-val mono">$${fmtPrice(ev.tp1, dec)}</div>
+      </div>
+      <div class="level-box tp">
+        <div class="lvl-lbl">TP 2 <span class="rr">${ev.rr_tp2}:1 (+$${ps.profit_at_tp2_usd})</span></div>
+        <div class="lvl-val mono">$${fmtPrice(ev.tp2, dec)}</div>
+      </div>
+      <div class="level-box tp">
+        <div class="lvl-lbl">TP 3 <span class="rr">${ev.rr_tp3}:1 (+$${ps.profit_at_tp3_usd})</span></div>
+        <div class="lvl-val mono">$${fmtPrice(ev.tp3, dec)}</div>
+      </div>
+    </div>
+    <div class="sizing-grid">
+      <div class="sizing-item"><span>Risk ($)</span><strong class="mono text-red">-$${ps.risk_usd}</strong></div>
+      <div class="sizing-item"><span>Position Size</span><strong class="mono">${ps.units} units</strong></div>
+      <div class="sizing-item"><span>Notional</span><strong class="mono">$${fmtPrice(ps.notional_usd, 2)}</strong></div>
+      <div class="sizing-item"><span>Margin (${ps.leverage}x)</span><strong class="mono">$${fmtPrice(ps.margin_required_usd, 2)}</strong></div>
+      ${ev.market === "futures" ? `
+        <div class="sizing-item"><span>Safe Max Lev</span><strong class="mono text-gold">${ps.safe_max_leverage}x</strong></div>
+        <div class="sizing-item"><span>Est. Liq</span><strong class="mono text-red">$${fmtPrice(ps.est_liquidation_price, dec)}</strong></div>
+      ` : ""}
+    </div>
+    ${warnHtml}
+    <button type="button" class="btn-gold full" id="trackCustomEntryAlertsBtn">&#128276; Track My Entry TPs &amp; SL with Voice Alert</button>
+  `;
+
+  document.getElementById("trackCustomEntryAlertsBtn")?.addEventListener("click", () => {
+    if (!window.AureusAlerts) return;
+    window.AureusAlerts.addTpAlert({
+      symbol: state.asset,
+      side: ev.side,
+      tp1: ev.tp1,
+      tp2: ev.tp2,
+      tp3: ev.tp3,
+      sl: ev.stop_loss,
+      almostPct: document.getElementById("alertAlmostPctInput")?.value || 0.35,
+    });
+  });
+}
+
+async function fetchDashboard(force = false) {
+  const icon = document.getElementById("refreshIcon");
+  icon.classList.add("spinning");
+  try {
+    const params = new URLSearchParams({
+      asset: state.asset,
+      exchange: state.exchange,
+      market: state.market,
+      mode: state.mode,
+      timeframe: state.timeframe,
+      force: force ? "1" : "0",
+    });
+    const res = await fetch(`/api/dashboard?${params.toString()}`);
+    const payload = await res.json();
+    state.data = payload;
+
+    document.getElementById("updatedAt").textContent = payload.updated_at || "Live";
+
+    const a = payload.analysis;
+    if (!a || a.error) {
+      document.getElementById("biasTitle").textContent = "DATA UNAVAILABLE";
+      document.getElementById("biasSub").textContent = a?.error || "Check symbol or switch exchange.";
+      return;
+    }
+
+    const dec = a.price_decimals ?? 2;
+    document.getElementById("chartTitle").textContent =
+      `${payload.query.asset} (${payload.query.exchange_symbol} · ${payload.query.exchange.toUpperCase()} ${payload.query.market.toUpperCase()} · ${payload.query.mode.toUpperCase()})`;
+    document.getElementById("chartLivePrice").textContent = `$${fmtPrice(a.current_price, dec)}`;
+
+    // Populate chart
+    const cList = a.candles || [];
+    candleSeries.setData(cList);
+    lastCandle = cList.length ? { ...cList[cList.length - 1] } : null;
+    ema20Series.setData(a.chart_emas?.ema20 || []);
+    ema50Series.setData(a.chart_emas?.ema50 || []);
+    ema200Series.setData(a.chart_emas?.ema200 || []);
+    if (vwapSeries) vwapSeries.setData(a.chart_emas?.vwap || []);
+    chart.timeScale().fitContent();
+
+    renderIntradayStrip(a);
+    renderKpis(payload);
+    renderPatternAndOutlook(a);
+    renderSupportResistance(a);
+    renderProjectedHighs(a);
+    renderSignalAndPlan(a);
+    renderIndicators(a);
+    renderNews(payload.news);
+    renderChartOverlays();
+    updateLiveBanner(payload.macro?.spot_gold, payload.tickers, payload.updated_at?.split(" ")[1] ? `${payload.updated_at.split(" ")[1]} UTC` : null);
+    updateLiveGauge(a.current_price);
+    connectBinanceWebSocket();
+
+    // Update calculator placeholder/value when switching mode cleanly
+    const entryInp = document.getElementById("entryPriceInput");
+    if (!entryInp.value || force) {
+      const p = a.plans?.primary;
+      if (p) entryInp.value = p.entry_mid;
+    }
+  } catch (err) {
+    console.error("Dashboard load error:", err);
+    document.getElementById("updatedAt").textContent = "Fetch Error";
+  } finally {
+    icon.classList.remove("spinning");
+  }
+}
+
+async function runCustomCalculator(e) {
+  if (e) e.preventDefault();
+  const entryVal = parseFloat(document.getElementById("entryPriceInput").value);
+  if (!entryVal || entryVal <= 0) return;
+
+  const body = {
+    asset: state.asset,
+    exchange: state.exchange,
+    market: state.market,
+    mode: state.mode,
+    timeframe: state.timeframe,
+    side: state.calcSide,
+    entry_price: entryVal,
+    account_size: parseFloat(document.getElementById("accountSizeInput").value) || 1000,
+    risk_pct: parseFloat(document.getElementById("riskPctInput").value) || 1.5,
+    leverage: parseFloat(document.getElementById("leverageInput").value) || 5,
+  };
+
+  try {
+    const res = await fetch("/api/evaluate-entry", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (data.evaluation && !data.evaluation.error) {
+      state.customEval = data.evaluation;
+      renderCustomResult(data.evaluation);
+      renderChartOverlays();
+    }
+  } catch (err) {
+    console.error("Custom evaluation failed:", err);
+  }
+}
+
+function setTradingMode(newMode) {
+  state.mode = newMode === "intraday" ? "intraday" : "swing";
+  document.querySelectorAll("#modeToggle button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.value === state.mode);
+  });
+  // Auto-select ideal default timeframe for the chosen mode
+  const targetTf = state.mode === "intraday" ? "15m" : "4h";
+  state.timeframe = targetTf;
+  document.querySelectorAll("#tfToggle button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.value === targetTf);
+  });
+  // Auto-toggle VWAP checkbox when switching into Intraday Mode
+  const vwapChk = document.getElementById("chkVwap");
+  if (vwapChk) vwapChk.checked = (state.mode === "intraday");
+  state.customEval = null;
+  document.getElementById("customResult").classList.add("hidden");
+  document.getElementById("entryPriceInput").value = "";
+  fetchDashboard();
+}
+
+function bindEvents() {
+  document.querySelectorAll("#modeToggle button").forEach((btn) => {
+    btn.addEventListener("click", () => setTradingMode(btn.dataset.value));
+  });
+
+  document.getElementById("quickIntradayToggleBtn").addEventListener("click", () => {
+    setTradingMode(state.mode === "intraday" ? "swing" : "intraday");
+  });
+
+  document.getElementById("exchangeSelect").addEventListener("change", (e) => {
+    state.exchange = e.target.value;
+    // Auto-toggle VWAP checkbox when switching into Intraday Mode
+  const vwapChk = document.getElementById("chkVwap");
+  if (vwapChk) vwapChk.checked = (state.mode === "intraday");
+  state.customEval = null;
+    document.getElementById("customResult").classList.add("hidden");
+    fetchDashboard();
+  });
+
+  document.querySelectorAll("#marketToggle button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#marketToggle button").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.market = btn.dataset.value;
+      fetchDashboard();
+    });
+  });
+
+  document.querySelectorAll("#tfToggle button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#tfToggle button").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.timeframe = btn.dataset.value;
+      fetchDashboard();
+    });
+  });
+
+  document.querySelectorAll("#planToggle button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#planToggle button").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.selectedPlanKey = btn.dataset.plan;
+      if (state.data?.analysis) {
+        renderSignalAndPlan(state.data.analysis);
+        renderChartOverlays();
+      }
+    });
+  });
+
+  document.querySelectorAll("#calcSideToggle button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#calcSideToggle button").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.calcSide = btn.dataset.side;
+    });
+  });
+
+  document.querySelectorAll("#newsFilter button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#newsFilter button").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.newsFilter = btn.dataset.filter;
+      if (state.data?.news) renderNews(state.data.news);
+    });
+  });
+
+  ["chkPatterns", "chkStructure", "chkPath", "chkEmas", "chkVwap"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener("change", renderChartOverlays);
+  });
+
+  document.getElementById("copyOutlookBtn").addEventListener("click", async () => {
+    const txt = state.data?.analysis?.outlook_report?.plain_text;
+    if (!txt) return;
+    try {
+      await navigator.clipboard.writeText(txt);
+      const btn = document.getElementById("copyOutlookBtn");
+      const old = btn.textContent;
+      btn.textContent = "Copied!";
+      setTimeout(() => { btn.textContent = old; }, 1600);
+    } catch (_) {}
+  });
+
+  document.getElementById("refreshBtn").addEventListener("click", () => fetchDashboard(true));
+  document.getElementById("customCalcForm").addEventListener("submit", runCustomCalculator);
+
+  document.getElementById("useCurrentPriceBtn").addEventListener("click", () => {
+    const p = state.data?.analysis?.current_price;
+    if (p) document.getElementById("entryPriceInput").value = p;
+  });
+
+  document.getElementById("useSuggestedPriceBtn").addEventListener("click", () => {
+    const p = state.data?.analysis?.plans?.[state.selectedPlanKey];
+    if (p) document.getElementById("entryPriceInput").value = p.entry_mid;
+  });
+
+  document.getElementById("loadPlanToCalcBtn").addEventListener("click", () => {
+    const p = state.data?.analysis?.plans?.[state.selectedPlanKey];
+    if (!p) return;
+    state.calcSide = p.side;
+    document.querySelectorAll("#calcSideToggle button").forEach((b) => {
+      b.classList.toggle("active", b.dataset.side === p.side);
+    });
+    document.getElementById("entryPriceInput").value = p.entry_mid;
+    runCustomCalculator();
+  });
+
+  document.getElementById("addCoinForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const inp = document.getElementById("newCoinInput");
+    let sym = inp.value.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+    if (!sym) return;
+    if (sym !== "GOLD" && !sym.endsWith("USDT") && !sym.endsWith("USD")) {
+      sym = `${sym}USDT`;
+    }
+    if (!state.watchlist.includes(sym)) {
+      state.watchlist.push(sym);
+      saveWatchlist();
+    }
+    inp.value = "";
+    state.asset = sym;
+    // Auto-toggle VWAP checkbox when switching into Intraday Mode
+  const vwapChk = document.getElementById("chkVwap");
+  if (vwapChk) vwapChk.checked = (state.mode === "intraday");
+  state.customEval = null;
+    document.getElementById("customResult").classList.add("hidden");
+    updateExchangeOptionsForAsset();
+    renderWatchlist();
+    fetchDashboard();
+  });
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  initChart();
+  updateExchangeOptionsForAsset();
+  renderWatchlist();
+  bindEvents();
+  if (window.AureusAlerts) window.AureusAlerts.init();
+  fetchDashboard();
+  // Live Spot Gold & Bybit ticker poll every 3 seconds
+  setInterval(pollLivePrice, 3000);
+  // Full technical, macro & news refresh every 60 seconds
+  setInterval(() => fetchDashboard(false), 60000);
+});

@@ -1,0 +1,419 @@
+"""
+Async Live Market Data Fetcher for:
+- Binance (Spot & USDT-M Futures)
+- Bybit (Spot & Linear Perpetual Futures)
+- Yahoo Finance (Gold Fiat COMEX Futures GC=F, US Dollar Index DXY, US 10Y Treasury Yield ^TNX)
+"""
+
+import asyncio
+import datetime
+from typing import Any, Dict, List, Optional
+import aiohttp
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+}
+
+BINANCE_TF_MAP = {"5m": "5m", "15m": "15m", "1h": "1h", "4h": "4h", "1d": "1d"}
+BYBIT_TF_MAP = {"5m": "5", "15m": "15", "1h": "60", "4h": "240", "1d": "D"}
+YAHOO_TF_MAP = {
+    "5m": ("5d", "5m"),
+    "15m": ("5d", "15m"),
+    "1h": ("1mo", "60m"),
+    "4h": ("3mo", "60m"),  # resampled to 4h
+    "1d": ("1y", "1d"),
+}
+
+
+async def _get_json(session: aiohttp.ClientSession, url: str, timeout: int = 10) -> Optional[Any]:
+    try:
+        async with session.get(url, headers=HEADERS, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+            if resp.status != 200:
+                return None
+            return await resp.json(content_type=None)
+    except Exception:
+        return None
+
+
+async def fetch_binance_candles(
+    session: aiohttp.ClientSession,
+    symbol: str,
+    timeframe: str = "4h",
+    market: str = "spot",
+    limit: int = 220,
+) -> List[Dict[str, Any]]:
+    tf = BINANCE_TF_MAP.get(timeframe, "4h")
+    urls = (
+        [
+            f"https://fapi.binance.com/fapi/v1/klines?symbol={symbol}&interval={tf}&limit={limit}",
+            f"https://data-api.binance.vision/api/v3/klines?symbol={symbol}&interval={tf}&limit={limit}",
+        ]
+        if market == "futures"
+        else [
+            f"https://api.binance.com/api/v3/klines?symbol={symbol}&interval={tf}&limit={limit}",
+            f"https://data-api.binance.vision/api/v3/klines?symbol={symbol}&interval={tf}&limit={limit}",
+        ]
+    )
+    data = None
+    for url in urls:
+        data = await _get_json(session, url)
+        if isinstance(data, list) and data:
+            break
+    if not isinstance(data, list):
+        return []
+    candles = []
+    for row in data:
+        candles.append({
+            "time": int(row[0] // 1000),
+            "open": float(row[1]),
+            "high": float(row[2]),
+            "low": float(row[3]),
+            "close": float(row[4]),
+            "volume": float(row[5]),
+        })
+    return candles
+
+
+async def fetch_bybit_candles(
+    session: aiohttp.ClientSession,
+    symbol: str,
+    timeframe: str = "4h",
+    market: str = "linear",
+    limit: int = 220,
+) -> List[Dict[str, Any]]:
+    tf = BYBIT_TF_MAP.get(timeframe, "240")
+    cat = "linear" if market == "futures" else "spot"
+    url = f"https://api.bybit.com/v5/market/kline?category={cat}&symbol={symbol}&interval={tf}&limit={limit}"
+    data = await _get_json(session, url)
+    lst = (data or {}).get("result", {}).get("list", [])
+    if not lst:
+        return []
+    # Bybit returns newest first -> reverse to chronological
+    candles = []
+    for row in reversed(lst):
+        candles.append({
+            "time": int(int(row[0]) // 1000),
+            "open": float(row[1]),
+            "high": float(row[2]),
+            "low": float(row[3]),
+            "close": float(row[4]),
+            "volume": float(row[5]),
+        })
+    return candles
+
+
+def _resample_candles(candles: List[Dict[str, Any]], bucket_seconds: int) -> List[Dict[str, Any]]:
+    if not candles:
+        return []
+    buckets: Dict[int, Dict[str, Any]] = {}
+    for c in candles:
+        b = (c["time"] // bucket_seconds) * bucket_seconds
+        if b not in buckets:
+            buckets[b] = dict(c, time=b)
+        else:
+            cur = buckets[b]
+            cur["high"] = max(cur["high"], c["high"])
+            cur["low"] = min(cur["low"], c["low"])
+            cur["close"] = c["close"]
+            cur["volume"] += c["volume"]
+    return [buckets[k] for k in sorted(buckets.keys())]
+
+
+async def fetch_yahoo_candles(
+    session: aiohttp.ClientSession,
+    ticker: str,
+    timeframe: str = "4h",
+) -> Dict[str, Any]:
+    rng, interval = YAHOO_TF_MAP.get(timeframe, ("3mo", "60m"))
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?range={rng}&interval={interval}"
+    data = await _get_json(session, url, timeout=12)
+    if not data or not data.get("chart", {}).get("result"):
+        return {"candles": [], "meta": {}}
+    res = data["chart"]["result"][0]
+    meta = res.get("meta", {})
+    ts = res.get("timestamp") or []
+    quote = (res.get("indicators", {}).get("quote") or [{}])[0]
+    opens = quote.get("open") or []
+    highs = quote.get("high") or []
+    lows = quote.get("low") or []
+    closes = quote.get("close") or []
+    vols = quote.get("volume") or []
+
+    candles = []
+    for i in range(len(ts)):
+        if i >= len(closes) or None in (opens[i], highs[i], lows[i], closes[i]):
+            continue
+        candles.append({
+            "time": int(ts[i]),
+            "open": float(opens[i]),
+            "high": float(highs[i]),
+            "low": float(lows[i]),
+            "close": float(closes[i]),
+            "volume": float(vols[i] or 0.0),
+        })
+
+    if timeframe == "4h" and candles:
+        candles = _resample_candles(candles, 4 * 3600)
+
+    return {
+        "candles": candles[-220:],
+        "meta": {
+            "symbol": ticker,
+            "price": meta.get("regularMarketPrice") or (candles[-1]["close"] if candles else None),
+            "prev_close": meta.get("chartPreviousClose"),
+            "currency": meta.get("currency", "USD"),
+            "exchange": meta.get("exchangeName", "COMEX"),
+        },
+    }
+
+
+async def fetch_exchange_tickers(session: aiohttp.ClientSession, symbol: str = "GOLD") -> Dict[str, Any]:
+    """
+    Fetch cross-exchange ticker snapshots for Binance Spot/Futures and Bybit Spot/Futures.
+    For GOLD, fetches PAXGUSDT on Binance & Bybit plus XAUTUSDT on Bybit.
+    """
+    sym_upper = symbol.upper()
+    is_gold = sym_upper in ("GOLD", "XAUUSD", "PAXGUSDT", "XAUTUSDT", "GC=F")
+    primary_crypto = "PAXGUSDT" if is_gold else sym_upper
+
+    tasks = {
+        "binance_spot": _get_json(session, f"https://api.binance.com/api/v3/ticker/24hr?symbol={primary_crypto}"),
+        "binance_vision": _get_json(session, f"https://data-api.binance.vision/api/v3/ticker/24hr?symbol={primary_crypto}"),
+        "binance_perp": _get_json(session, f"https://fapi.binance.com/fapi/v1/ticker/24hr?symbol={primary_crypto}"),
+        "binance_funding": _get_json(session, f"https://fapi.binance.com/fapi/v1/premiumIndex?symbol={primary_crypto}"),
+        "binance_oi": _get_json(session, f"https://fapi.binance.com/fapi/v1/openInterest?symbol={primary_crypto}"),
+        "bybit_spot": _get_json(session, f"https://api.bybit.com/v5/market/tickers?category=spot&symbol={primary_crypto}"),
+        "bybit_linear": _get_json(session, f"https://api.bybit.com/v5/market/tickers?category=linear&symbol={primary_crypto}"),
+    }
+    if is_gold:
+        tasks["bybit_xaut_spot"] = _get_json(session, "https://api.bybit.com/v5/market/tickers?category=spot&symbol=XAUTUSDT")
+        tasks["bybit_xaut_linear"] = _get_json(session, "https://api.bybit.com/v5/market/tickers?category=linear&symbol=XAUTUSDT")
+
+    keys = list(tasks.keys())
+    vals = await asyncio.gather(*tasks.values())
+    raw = dict(zip(keys, vals))
+
+    def _parse_bybit(d):
+        lst = (d or {}).get("result", {}).get("list", [])
+        if not lst:
+            return None
+        t = lst[0]
+        return {
+            "symbol": t.get("symbol"),
+            "last": float(t["lastPrice"]) if t.get("lastPrice") else None,
+            "high24h": float(t["highPrice24h"]) if t.get("highPrice24h") else None,
+            "low24h": float(t["lowPrice24h"]) if t.get("lowPrice24h") else None,
+            "change24h_pct": round(float(t["price24hPcnt"]) * 100, 2) if t.get("price24hPcnt") else None,
+            "turnover24h": float(t["turnover24h"]) if t.get("turnover24h") else None,
+            "funding_rate": float(t["fundingRate"]) if t.get("fundingRate") not in (None, "") else None,
+            "open_interest_usd": float(t["openInterestValue"]) if t.get("openInterestValue") not in (None, "") else None,
+        }
+
+    b_spot = raw.get("binance_spot") or raw.get("binance_vision") or {}
+    b_perp = raw.get("binance_perp") or {}
+    b_fund = raw.get("binance_funding") or {}
+    b_oi = raw.get("binance_oi") or {}
+
+    binance_spot = None
+    if b_spot.get("lastPrice"):
+        binance_spot = {
+            "symbol": primary_crypto,
+            "last": float(b_spot["lastPrice"]),
+            "high24h": float(b_spot["highPrice"]),
+            "low24h": float(b_spot["lowPrice"]),
+            "change24h_pct": round(float(b_spot["priceChangePercent"]), 2),
+            "turnover24h": float(b_spot["quoteVolume"]),
+        }
+
+    binance_futures = None
+    if b_perp.get("lastPrice"):
+        oi_usd = None
+        if b_oi.get("openInterest") and b_perp.get("lastPrice"):
+            oi_usd = float(b_oi["openInterest"]) * float(b_perp["lastPrice"])
+        binance_futures = {
+            "symbol": primary_crypto,
+            "last": float(b_perp["lastPrice"]),
+            "mark_price": float(b_fund["markPrice"]) if b_fund.get("markPrice") else None,
+            "high24h": float(b_perp["highPrice"]),
+            "low24h": float(b_perp["lowPrice"]),
+            "change24h_pct": round(float(b_perp["priceChangePercent"]), 2),
+            "turnover24h": float(b_perp["quoteVolume"]),
+            "funding_rate": float(b_fund["lastFundingRate"]) if b_fund.get("lastFundingRate") else None,
+            "open_interest_usd": oi_usd,
+        }
+
+    return {
+        "binance_spot": binance_spot,
+        "binance_futures": binance_futures,
+        "bybit_spot": _parse_bybit(raw.get("bybit_spot")),
+        "bybit_futures": _parse_bybit(raw.get("bybit_linear")),
+        "bybit_xaut_spot": _parse_bybit(raw.get("bybit_xaut_spot")) if is_gold else None,
+        "bybit_xaut_futures": _parse_bybit(raw.get("bybit_xaut_linear")) if is_gold else None,
+    }
+
+
+async def fetch_live_spot_gold(session: aiohttp.ClientSession) -> Dict[str, Any]:
+    """
+    Fetch real-time Spot Fiat Gold (XAU/USD) Bid/Ask/Mid from Swissquote public BBO feed,
+    with gold-api.com fallback.
+    """
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    # Forex market hours check: Sunday 22:00 UTC to Friday 22:00 UTC
+    wd = now_utc.weekday()  # Mon=0 .. Sun=6
+    forex_open = True
+    if wd == 5 or (wd == 4 and now_utc.hour >= 22) or (wd == 6 and now_utc.hour < 22):
+        forex_open = False
+
+    sq_task = _get_json(
+        session,
+        "https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/XAU/USD",
+        timeout=6,
+    )
+    gapi_task = _get_json(session, "https://api.gold-api.com/price/XAU", timeout=6)
+    sq_data, gapi_data = await asyncio.gather(sq_task, gapi_task)
+
+    bid = ask = mid = spread = None
+    source = None
+    ts_str = now_utc.strftime("%H:%M:%S UTC")
+
+    if isinstance(sq_data, list) and sq_data:
+        try:
+            profiles = sq_data[0].get("spreadProfilePrices") or []
+            # Pick tightest available profile (elite/prime/standard)
+            best = sorted(profiles, key=lambda p: abs(float(p.get("ask", 0)) - float(p.get("bid", 0))))[0]
+            bid = float(best["bid"])
+            ask = float(best["ask"])
+            mid = (bid + ask) / 2.0
+            spread = ask - bid
+            source = "Swissquote Live Spot"
+        except Exception:
+            pass
+
+    if mid is None and isinstance(gapi_data, dict) and gapi_data.get("price"):
+        mid = float(gapi_data["price"])
+        source = "Gold-API Live Spot"
+        if gapi_data.get("updatedAt"):
+            ts_str = str(gapi_data["updatedAt"]).replace("T", " ").replace("Z", " UTC")
+
+    return {
+        "available": mid is not None,
+        "symbol": "XAU/USD",
+        "price": round(mid, 2) if mid is not None else None,
+        "bid": round(bid, 2) if bid is not None else None,
+        "ask": round(ask, 2) if ask is not None else None,
+        "spread": round(spread, 2) if spread is not None else None,
+        "source": source or "Unavailable",
+        "forex_market_status": "OPEN" if forex_open else "WEEKEND / PRE-OPEN",
+        "updated_at": ts_str,
+    }
+
+
+async def fetch_macro_snapshot(session: aiohttp.ClientSession) -> Dict[str, Any]:
+    """
+    Fetch Spot Fiat Gold (XAU/USD), Gold Futures benchmark (GC=F), US Dollar Index (DXY),
+    US 10Y Yield (^TNX), and BTC context.
+    """
+    spot_gold_task = fetch_live_spot_gold(session)
+    gc_task = fetch_yahoo_candles(session, "GC=F", "1d")
+    dxy_task = fetch_yahoo_candles(session, "DX-Y.NYB", "1d")
+    tnx_task = fetch_yahoo_candles(session, "^TNX", "1d")
+    btc_task = _get_json(session, "https://data-api.binance.vision/api/v3/ticker/24hr?symbol=BTCUSDT")
+
+    spot_gold, gc, dxy, tnx, btc = await asyncio.gather(
+        spot_gold_task, gc_task, dxy_task, tnx_task, btc_task
+    )
+
+    def _summarize(obj: Dict[str, Any], name: str) -> Dict[str, Any]:
+        candles = obj.get("candles") or []
+        if not candles:
+            return {"name": name, "available": False}
+        last = candles[-1]["close"]
+        prev = candles[-2]["close"] if len(candles) >= 2 else last
+        chg_pct = ((last - prev) / prev * 100) if prev else 0.0
+        high_30 = max(c["high"] for c in candles[-22:])
+        low_30 = min(c["low"] for c in candles[-22:])
+        high_6m = max(c["high"] for c in candles[-126:])
+        low_6m = min(c["low"] for c in candles[-126:])
+        ema20 = _simple_ema([c["close"] for c in candles], 20)
+        ema50 = _simple_ema([c["close"] for c in candles], 50)
+        trend = "BULLISH" if (ema20 and ema50 and last > ema20 > ema50) else (
+            "BEARISH" if (ema20 and ema50 and last < ema20 < ema50) else "NEUTRAL"
+        )
+        last_dt = datetime.datetime.fromtimestamp(candles[-1]["time"], datetime.timezone.utc).strftime("%Y-%m-%d")
+        return {
+            "name": name,
+            "available": True,
+            "price": round(last, 3),
+            "change_pct": round(chg_pct, 2),
+            "ema20": round(ema20, 3) if ema20 else None,
+            "ema50": round(ema50, 3) if ema50 else None,
+            "high_30d": round(high_30, 3),
+            "low_30d": round(low_30, 3),
+            "high_6m": round(high_6m, 3),
+            "low_6m": round(low_6m, 3),
+            "trend": trend,
+            "as_of": last_dt,
+        }
+
+    dxy_sum = _summarize(dxy, "US Dollar Index (DXY)")
+    tnx_sum = _summarize(tnx, "US 10Y Treasury Yield")
+    gc_sum = _summarize(gc, "COMEX Gold Futures (GC=F)")
+
+    # Compute macro impact score on Gold in [-100, +100]
+    # Strong DXY & Rising Yields = Bearish for Gold
+    macro_score = 0.0
+    notes = []
+    if dxy_sum.get("available"):
+        if dxy_sum["trend"] == "BULLISH":
+            macro_score -= 40
+            notes.append(f"DXY is in an uptrend ({dxy_sum['price']}, above EMA20/50) — headwind for Gold.")
+        elif dxy_sum["trend"] == "BEARISH":
+            macro_score += 40
+            notes.append(f"DXY is weakening ({dxy_sum['price']}, below EMA20/50) — tailwind for Gold.")
+        else:
+            notes.append(f"DXY is consolidating near {dxy_sum['price']}.")
+        if dxy_sum["price"] >= 105.0:
+            macro_score -= 15
+            notes.append("Elevated DXY (>105) caps aggressive upside bounces in XAU/USD.")
+
+    if tnx_sum.get("available"):
+        if tnx_sum["price"] >= 4.75:
+            macro_score -= 25
+            notes.append(f"US 10Y Yield elevated at {tnx_sum['price']}% — raises opportunity cost of holding Gold.")
+        elif tnx_sum["trend"] == "BEARISH":
+            macro_score += 25
+            notes.append(f"Falling US 10Y yields ({tnx_sum['price']}%) support Gold upside.")
+        else:
+            notes.append(f"US 10Y Yield steady near {tnx_sum['price']}%.")
+
+    macro_score = max(-100.0, min(100.0, macro_score))
+    macro_bias = "BULLISH" if macro_score >= 20 else ("BEARISH" if macro_score <= -20 else "NEUTRAL")
+
+    btc_info = None
+    if isinstance(btc, dict) and btc.get("lastPrice"):
+        btc_info = {
+            "price": round(float(btc["lastPrice"]), 2),
+            "change24h_pct": round(float(btc["priceChangePercent"]), 2),
+        }
+
+    return {
+        "spot_gold": spot_gold,
+        "gold_fiat": gc_sum,
+        "dxy": dxy_sum,
+        "us10y": tnx_sum,
+        "btc_context": btc_info,
+        "macro_score": round(macro_score, 1),
+        "macro_bias": macro_bias,
+        "notes": notes,
+        "gold_fiat_daily_candles": gc.get("candles") or [],
+    }
+
+
+def _simple_ema(values: List[float], period: int) -> Optional[float]:
+    if len(values) < period:
+        return None
+    k = 2.0 / (period + 1)
+    e = sum(values[:period]) / period
+    for v in values[period:]:
+        e = v * k + e * (1.0 - k)
+    return e

@@ -1,0 +1,320 @@
+"""
+Vercel FastAPI Production Entrypoint for AUREUS Gold & Crypto Signal Intelligence Dashboard.
+Serves the frontend via StaticFiles/FileResponse and all live API endpoints on Fluid Compute.
+"""
+
+import asyncio
+import datetime
+import time
+from pathlib import Path
+from typing import Any, Dict, Tuple
+
+import aiohttp
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from backend.market_data import (
+    fetch_binance_candles,
+    fetch_bybit_candles,
+    fetch_exchange_tickers,
+    fetch_live_spot_gold,
+    fetch_macro_snapshot,
+    fetch_yahoo_candles,
+)
+from backend.news_engine import fetch_asset_news
+from backend.analysis import analyze_market, evaluate_custom_entry
+
+BASE_DIR = Path(__file__).resolve().parent
+FRONTEND_DIR = BASE_DIR / "frontend"
+
+app = FastAPI(title="AUREUS Gold & Crypto Signal Intelligence Dashboard")
+app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+
+_CACHE: Dict[str, Tuple[float, Any]] = {}
+
+
+def cache_get(key: str, ttl: float) -> Any:
+    item = _CACHE.get(key)
+    if not item:
+        return None
+    ts, val = item
+    if time.time() - ts > ttl:
+        return None
+    return val
+
+
+def cache_set(key: str, val: Any) -> None:
+    _CACHE[key] = (time.time(), val)
+
+
+def _resolve_symbol_for_exchange(asset: str, exchange: str) -> str:
+    a = asset.upper().strip()
+    if a in ("GOLD", "XAUUSD", "GC=F"):
+        if exchange == "gold_fiat":
+            return "GC=F"
+        if exchange == "bybit_xaut":
+            return "XAUTUSDT"
+        return "PAXGUSDT"
+    if exchange == "gold_fiat":
+        return "GC=F"
+    if not a.endswith("USDT") and not a.endswith("USD"):
+        return f"{a}USDT"
+    return a
+
+
+async def build_dashboard_payload(
+    session: aiohttp.ClientSession,
+    asset: str = "GOLD",
+    exchange: str = "binance",
+    market: str = "futures",
+    timeframe: str = "4h",
+    mode: str = "swing",
+    force: bool = False,
+) -> Dict[str, Any]:
+    asset = asset.upper().strip() or "GOLD"
+    exchange = exchange.lower().strip() or "binance"
+    market = market.lower().strip() or "futures"
+    mode = "intraday" if str(mode).lower().strip() == "intraday" else "swing"
+    timeframe = timeframe.lower().strip() or ("15m" if mode == "intraday" else "4h")
+
+    cache_key = f"dash:{asset}:{exchange}:{market}:{timeframe}:{mode}"
+    if not force:
+        cached = cache_get(cache_key, ttl=15.0 if mode == "intraday" else 20.0)
+        if cached:
+            return cached
+
+    ex_symbol = _resolve_symbol_for_exchange(asset, exchange)
+    macro_key = "macro:global"
+    news_key = f"news:{'GOLD' if asset in ('GOLD', 'XAUUSD', 'PAXGUSDT', 'XAUTUSDT', 'GC=F') else asset}"
+
+    macro_cached = None if force else cache_get(macro_key, ttl=60.0)
+    news_cached = None if force else cache_get(news_key, ttl=180.0)
+
+    async def get_macro():
+        if macro_cached is not None:
+            return macro_cached
+        m = await fetch_macro_snapshot(session)
+        cache_set(macro_key, m)
+        return m
+
+    async def get_news():
+        if news_cached is not None:
+            return news_cached
+        n = await fetch_asset_news(session, asset)
+        cache_set(news_key, n)
+        return n
+
+    async def get_candles(tf: str):
+        if exchange == "gold_fiat":
+            res = await fetch_yahoo_candles(session, "GC=F", tf)
+            return res.get("candles") or []
+        elif exchange in ("bybit", "bybit_xaut"):
+            c = await fetch_bybit_candles(session, ex_symbol, tf, market=market, limit=220)
+            if not c and market == "spot":
+                c = await fetch_bybit_candles(session, ex_symbol, tf, market="futures", limit=220)
+            if not c:
+                c = await fetch_binance_candles(session, ex_symbol, tf, market="spot", limit=220)
+            return c
+        else:
+            c = await fetch_binance_candles(session, ex_symbol, tf, market=market, limit=220)
+            if not c and market == "futures":
+                c = await fetch_binance_candles(session, ex_symbol, tf, market="spot", limit=220)
+            return c
+
+    candles, anchor_1h_candles, daily_candles, tickers, macro, news = await asyncio.gather(
+        get_candles(timeframe),
+        get_candles("1h") if timeframe != "1h" else asyncio.sleep(0, result=None),
+        get_candles("1d"),
+        fetch_exchange_tickers(session, asset),
+        get_macro(),
+        get_news(),
+    )
+
+    if anchor_1h_candles is None:
+        anchor_1h_candles = candles
+    if not daily_candles:
+        daily_candles = candles
+
+    analysis = analyze_market(
+        symbol=asset,
+        exchange=exchange,
+        market=market,
+        timeframe=timeframe,
+        mode=mode,
+        candles=candles,
+        anchor_1h_candles=anchor_1h_candles,
+        daily_candles=daily_candles,
+        tickers=tickers,
+        macro=macro,
+        news=news,
+    )
+
+    macro_clean = {k: v for k, v in macro.items() if k != "gold_fiat_daily_candles"}
+
+    payload = {
+        "status": "ok",
+        "updated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "query": {
+            "asset": asset,
+            "exchange": exchange,
+            "exchange_symbol": ex_symbol,
+            "market": market,
+            "timeframe": timeframe,
+            "mode": mode,
+        },
+        "tickers": tickers,
+        "macro": macro_clean,
+        "news": news,
+        "analysis": analysis,
+    }
+    cache_set(cache_key, payload)
+    return payload
+
+
+@app.get("/")
+async def index():
+    return FileResponse(FRONTEND_DIR / "index.html")
+
+
+@app.get("/api/health")
+async def health():
+    return {"status": "healthy", "service": "gold-signal-dashboard", "runtime": "vercel-fastapi"}
+
+
+@app.get("/api/live-price")
+async def live_price(asset: str = "GOLD"):
+    asset = asset.upper().strip() or "GOLD"
+    cache_key = f"live:{asset}"
+    cached = cache_get(cache_key, ttl=2.0)
+    if cached:
+        return cached
+
+    async with aiohttp.ClientSession() as session:
+        spot_gold, tickers = await asyncio.gather(
+            fetch_live_spot_gold(session),
+            fetch_exchange_tickers(session, asset),
+        )
+
+    payload = {
+        "status": "ok",
+        "asset": asset,
+        "server_time_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S UTC"),
+        "spot_gold": spot_gold,
+        "tickers": tickers,
+    }
+    cache_set(cache_key, payload)
+    return payload
+
+
+@app.get("/api/watchlist-prices")
+async def watchlist_prices(symbols: str = "GOLD,BTCUSDT"):
+    sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+    sym_list = list(dict.fromkeys(sym_list))[:15]
+    if not sym_list:
+        return {"status": "ok", "prices": {}}
+
+    cache_key = "wl_prices:" + ",".join(sorted(sym_list))
+    cached = cache_get(cache_key, ttl=2.0)
+    if cached:
+        return cached
+
+    async with aiohttp.ClientSession() as session:
+        async def fetch_one(sym: str):
+            if sym in ("GOLD", "XAUUSD", "GC=F"):
+                sg = await fetch_live_spot_gold(session)
+                t = await fetch_exchange_tickers(session, "GOLD")
+                paxg = (t.get("binance_futures") or t.get("binance_spot") or {}).get("last")
+                spot_p = sg.get("price") if sg.get("available") else paxg
+                return sym, {
+                    "price": paxg or spot_p,
+                    "spot_gold": spot_p,
+                    "paxg": paxg,
+                    "source": "Binance PAXG / Spot XAU",
+                }
+            norm = sym if (sym.endswith("USDT") or sym.endswith("USD")) else f"{sym}USDT"
+            t = await fetch_exchange_tickers(session, norm)
+            bf = (t.get("binance_futures") or {}).get("last")
+            bs = (t.get("binance_spot") or {}).get("last")
+            by = (t.get("bybit_futures") or t.get("bybit_spot") or {}).get("last")
+            p = bf or bs or by
+            return sym, {
+                "price": p,
+                "binance_futures": bf,
+                "binance_spot": bs,
+                "bybit": by,
+                "source": "Binance" if (bf or bs) else ("Bybit" if by else "Unavailable"),
+            }
+
+        pairs = await asyncio.gather(*[fetch_one(s) for s in sym_list])
+
+    payload = {
+        "status": "ok",
+        "server_time_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S UTC"),
+        "prices": {k: v for k, v in pairs},
+    }
+    cache_set(cache_key, payload)
+    return payload
+
+
+@app.get("/api/dashboard")
+async def dashboard(
+    asset: str = "GOLD",
+    exchange: str = "binance",
+    market: str = "futures",
+    mode: str = "swing",
+    timeframe: str = "",
+    force: str = "0",
+):
+    tf = timeframe.strip() or ("15m" if mode.lower() == "intraday" else "4h")
+    async with aiohttp.ClientSession() as session:
+        return await build_dashboard_payload(
+            session=session,
+            asset=asset,
+            exchange=exchange,
+            market=market,
+            timeframe=tf,
+            mode=mode,
+            force=(force == "1"),
+        )
+
+
+@app.post("/api/evaluate-entry")
+async def evaluate_entry(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "Invalid JSON body."}, status_code=400)
+
+    asset = str(body.get("asset", "GOLD"))
+    exchange = str(body.get("exchange", "binance"))
+    market = str(body.get("market", "futures"))
+    mode = str(body.get("mode", "swing"))
+    timeframe = str(body.get("timeframe", "15m" if mode.lower() == "intraday" else "4h"))
+    side = str(body.get("side", "SELL")).upper()
+
+    try:
+        entry_price = float(body.get("entry_price", 0))
+        account_size = float(body.get("account_size", 1000))
+        risk_pct = float(body.get("risk_pct", 1.5))
+        leverage = float(body.get("leverage", 5))
+    except (TypeError, ValueError):
+        return JSONResponse({"error": "Numeric fields must be valid numbers."}, status_code=400)
+
+    async with aiohttp.ClientSession() as session:
+        payload = await build_dashboard_payload(session, asset, exchange, market, timeframe, mode=mode)
+
+    analysis = payload.get("analysis") or {}
+    if "error" in analysis:
+        return JSONResponse({"error": analysis["error"]}, status_code=400)
+
+    result = evaluate_custom_entry(
+        analysis=analysis,
+        side=side,
+        entry_price=entry_price,
+        market=market,
+        account_size=max(10.0, account_size),
+        risk_pct=max(0.1, min(25.0, risk_pct)),
+        leverage=max(1.0, min(100.0, leverage)),
+    )
+    return {"status": "ok", "evaluation": result}

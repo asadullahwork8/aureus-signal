@@ -1,0 +1,581 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AUREUS // Gold & Crypto Signal Intelligence Dashboard</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <!-- FLOATING LIVE NOTIFICATION TOAST STACK -->
+  <div id="toastStack" class="toast-stack" aria-live="assertive"></div>
+
+  <div class="app-shell">
+    <!-- TOP HEADER / COMMAND BAR -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon">Au</div>
+        <div>
+          <div class="brand-title">AUREUS <span class="brand-sub">SIGNAL TERMINAL</span></div>
+          <div class="brand-meta">ANALYSIS &amp; SIGNALS ONLY &middot; NO ACCOUNT CONTROL &middot; MANUAL EXECUTION</div>
+        </div>
+      </div>
+
+      <div class="controls-bar">
+        <div class="control-group">
+          <label for="exchangeSelect">Exchange / Feed</label>
+          <select id="exchangeSelect">
+            <option value="binance">Binance (PAXG/USDT)</option>
+            <option value="bybit">Bybit (PAXG/USDT)</option>
+            <option value="bybit_xaut">Bybit (XAUT/USDT)</option>
+            <option value="gold_fiat">Gold Fiat (COMEX GC=F)</option>
+          </select>
+        </div>
+
+        <div class="control-group">
+          <label>Trading Mode</label>
+          <div class="segmented" id="modeToggle">
+            <button data-value="swing" class="active">Swing</button>
+            <button data-value="intraday" class="mode-intraday">Intraday</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <label>Market</label>
+          <div class="segmented" id="marketToggle">
+            <button data-value="futures" class="active">Futures</button>
+            <button data-value="spot">Spot</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <label>Timeframe</label>
+          <div class="segmented" id="tfToggle">
+            <button data-value="5m">5m</button>
+            <button data-value="15m">15m</button>
+            <button data-value="1h">1H</button>
+            <button data-value="4h" class="active">4H</button>
+            <button data-value="1d">1D</button>
+          </div>
+        </div>
+
+        <div class="control-actions">
+          <div style="display:flex; gap:6px; align-items:center;">
+            <button id="headerAlertBtn" class="btn-alert-pill" title="Open Voice & Sound TP Alert Center">
+              &#128276; <span id="headerAlertCount">0 Active</span>
+            </button>
+            <button id="refreshBtn" class="btn-gold" title="Refresh live candles, macro & news">
+              <span class="spin-icon" id="refreshIcon">&#8635;</span> Refresh
+            </button>
+          </div>
+          <div class="live-status">
+            <span class="dot-live" id="statusDot"></span>
+            <span id="updatedAt">Loading...</span>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- EXTENSIBLE WATCHLIST BAR -->
+    <section class="watchlist-bar">
+      <div class="watchlist-label">WATCHLIST</div>
+      <div class="watchlist-pills" id="watchlistPills"></div>
+      <form class="add-coin-form" id="addCoinForm">
+        <input type="text" id="newCoinInput" placeholder="Add coin (e.g. BTCUSDT, SOLUSDT)" autocomplete="off" />
+        <button type="submit">+ Add</button>
+      </form>
+    </section>
+
+    <!-- LIVE GOLD PRICE INDICATOR BANNER -->
+    <section class="live-gold-banner" id="liveGoldBanner">
+      <div class="live-gold-hero">
+        <div class="live-pill-row">
+          <span class="live-badge"><span class="pulse-dot"></span> LIVE GOLD SPOT (XAU/USD)</span>
+          <span class="market-status-pill" id="forexMarketStatus">--</span>
+          <span class="live-clock mono" id="liveTickClock">--:--:-- UTC</span>
+        </div>
+        <div class="live-price-row">
+          <div class="live-big-price mono" id="liveSpotGoldPrice">--</div>
+          <div class="live-tick-delta mono" id="liveSpotDelta"></div>
+        </div>
+        <div class="live-bid-ask mono" id="liveBidAsk">Bid: -- &middot; Ask: -- &middot; Spread: --</div>
+      </div>
+
+      <div class="live-feeds-compare">
+        <div class="feed-chip">
+          <div class="feed-chip-top">
+            <span class="feed-name">Binance <span id="liveBinanceSym">PAXG/USDT</span></span>
+            <span class="ws-tag" id="binanceWsTag">WS</span>
+          </div>
+          <div class="feed-price mono" id="liveBinancePrice">--</div>
+          <div class="feed-diff mono" id="liveBinanceDiff">vs Spot Gold: --</div>
+        </div>
+
+        <div class="feed-chip">
+          <div class="feed-chip-top">
+            <span class="feed-name">Bybit <span id="liveBybitSym">XAUT/USDT</span></span>
+            <span class="ws-tag live-poll">LIVE</span>
+          </div>
+          <div class="feed-price mono" id="liveBybitPrice">--</div>
+          <div class="feed-diff mono" id="liveBybitDiff">vs Spot Gold: --</div>
+        </div>
+
+        <div class="feed-chip">
+          <div class="feed-chip-top">
+            <span class="feed-name">COMEX Futures (GC=F)</span>
+            <span class="ws-tag muted">FUTURES</span>
+          </div>
+          <div class="feed-price mono" id="liveComexPrice">--</div>
+          <div class="feed-diff mono" id="liveComexDiff">Futures Basis: --</div>
+        </div>
+      </div>
+
+      <div class="live-gauge-box">
+        <div class="gauge-top">
+          <span class="gauge-title" id="gaugeTitle">LIVE PRICE POSITION (CHART FEED)</span>
+          <span class="gauge-distance mono" id="gaugeDistance">Calculating...</span>
+        </div>
+        <div class="gauge-track">
+          <div class="gauge-fill" id="gaugeFill" style="width: 50%"></div>
+          <div class="gauge-marker" id="gaugeMarker" style="left: 50%"></div>
+        </div>
+        <div class="gauge-labels mono">
+          <span class="text-green" id="gaugeS1">S1: --</span>
+          <span class="text-gold" id="gaugeNow">NOW: --</span>
+          <span class="text-red" id="gaugeR1">R1: --</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- INTRADAY SESSION & KEY LEVELS STRIP (VISIBLE AT SIGHT) -->
+    <section class="intraday-strip" id="intradayStrip">
+      <div class="intraday-session-block">
+        <div class="intra-head">
+          <span class="intra-title">INTRADAY SESSION &amp; KEY LEVELS</span>
+          <span class="tag tag-cyan" id="intraModeStatusPill">SWING ACTIVE</span>
+          <button type="button" class="mini-btn" id="quickIntradayToggleBtn">Switch to Intraday &rarr;</button>
+        </div>
+        <div class="intra-session-row">
+          <strong id="sessionName">--</strong>
+          <span class="tag" id="sessionQuality">--</span>
+          <span class="mono intra-clocks" id="sessionClocks">-- UTC &middot; -- PKT</span>
+        </div>
+        <div class="intra-advice" id="sessionAdvice">Loading session liquidity...</div>
+      </div>
+
+      <div class="intraday-levels-grid">
+        <div class="intra-lvl-card vwap-card">
+          <div class="intra-lvl-lbl">SESSION VWAP</div>
+          <div class="intra-lvl-val mono" id="intraVwap">--</div>
+          <div class="intra-lvl-sub" id="intraVwapBias">--</div>
+        </div>
+        <div class="intra-lvl-card">
+          <div class="intra-lvl-lbl">PREV DAY HIGH (PDH)</div>
+          <div class="intra-lvl-val mono text-red" id="intraPdh">--</div>
+          <div class="intra-lvl-sub">Liquidity Ceiling</div>
+        </div>
+        <div class="intra-lvl-card">
+          <div class="intra-lvl-lbl">PREV DAY LOW (PDL)</div>
+          <div class="intra-lvl-val mono text-green" id="intraPdl">--</div>
+          <div class="intra-lvl-sub">Liquidity Floor</div>
+        </div>
+        <div class="intra-lvl-card">
+          <div class="intra-lvl-lbl">TODAY HIGH / LOW</div>
+          <div class="intra-lvl-val mono" id="intraDayRange">--</div>
+          <div class="intra-lvl-sub mono" id="intraDayOpen">Open: --</div>
+        </div>
+        <div class="intra-lvl-card">
+          <div class="intra-lvl-lbl">ASIAN RANGE (00–07 UTC)</div>
+          <div class="intra-lvl-val mono" id="intraAsiaRange">--</div>
+          <div class="intra-lvl-sub">London Sweep Zone</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CROSS-EXCHANGE & MACRO LIVE STRIP -->
+    <section class="kpi-strip" id="kpiStrip">
+      <div class="kpi-card gold-accent">
+        <div class="kpi-head">
+          <span>Spot Gold (XAU/USD)</span>
+          <span class="tag tag-gold" id="kpiFiatTrend">--</span>
+        </div>
+        <div class="kpi-val mono" id="kpiFiatPrice">--</div>
+        <div class="kpi-sub" id="kpiFiatSub">COMEX Benchmark</div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-head">
+          <span id="kpiBinanceTitle">Binance PAXG/USDT</span>
+          <span class="tag" id="kpiBinanceChg">--</span>
+        </div>
+        <div class="kpi-val mono" id="kpiBinancePrice">--</div>
+        <div class="kpi-sub" id="kpiBinanceSub">Spot &amp; Futures Funding</div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-head">
+          <span id="kpiBybitTitle">Bybit Futures</span>
+          <span class="tag" id="kpiBybitChg">--</span>
+        </div>
+        <div class="kpi-val mono" id="kpiBybitPrice">--</div>
+        <div class="kpi-sub" id="kpiBybitSub">Funding &amp; Open Interest</div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-head">
+          <span>US Dollar (DXY)</span>
+          <span class="tag" id="kpiDxyTrend">--</span>
+        </div>
+        <div class="kpi-val mono" id="kpiDxyPrice">--</div>
+        <div class="kpi-sub" id="kpiDxySub">Inverse Gold Driver</div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-head">
+          <span>US 10Y Yield</span>
+          <span class="tag" id="kpiTnxTrend">--</span>
+        </div>
+        <div class="kpi-val mono" id="kpiTnxPrice">--</div>
+        <div class="kpi-sub" id="kpiTnxSub">Rate Pressure Gauge</div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-head">
+          <span>Public News Pulse</span>
+          <span class="tag" id="kpiNewsTag">--</span>
+        </div>
+        <div class="kpi-val mono" id="kpiNewsScore">--</div>
+        <div class="kpi-sub" id="kpiNewsSub">Live RSS Sentiment</div>
+      </div>
+    </section>
+
+    <!-- MAIN 2-COLUMN WORKSPACE -->
+    <main class="workspace-grid">
+      <!-- LEFT COLUMN: CHART + S/R + PROJECTED HIGHS + LIVE NEWS -->
+      <div class="col-left">
+        <!-- INTERACTIVE CHART CARD (CLEAN PATTERN & STRUCTURE VIEW) -->
+        <section class="panel chart-panel">
+          <div class="panel-header">
+            <div>
+              <h2 class="panel-title">
+                <span id="chartTitle">GOLD (PAXG/USDT)</span>
+                <span class="price-pill mono" id="chartLivePrice">--</span>
+              </h2>
+              <div class="chart-ohlc mono" id="chartOhlc">Hover over candles to inspect OHLCV</div>
+            </div>
+            <div class="chart-toggles">
+              <label class="toggle-chip"><input type="checkbox" id="chkPatterns" checked /> Pattern Shapes</label>
+              <label class="toggle-chip"><input type="checkbox" id="chkStructure" checked /> BOS / CHoCH</label>
+              <label class="toggle-chip"><input type="checkbox" id="chkPath" checked /> Projected Path</label>
+              <label class="toggle-chip"><input type="checkbox" id="chkEmas" checked /> EMAs</label>
+              <label class="toggle-chip"><input type="checkbox" id="chkVwap" /> VWAP</label>
+            </div>
+          </div>
+
+          <!-- Visual Pattern Proof Strip -->
+          <div class="pattern-proof-bar" id="patternProofBar">
+            <div class="pattern-proof-head">
+              <span class="tag tag-gold" id="patternDirTag">ANALYZING</span>
+              <strong id="patternName">Detecting Chart Pattern &amp; Market Structure...</strong>
+            </div>
+            <div class="pattern-proof-desc" id="patternSummary">Scanning swing highs/lows, Head &amp; Shoulders, Double Top/Bottom, Channels, and BOS/CHoCH shifts...</div>
+          </div>
+
+          <div id="chartContainer" class="chart-box"></div>
+        </section>
+
+        <!-- TEMPLATE-STYLE MARKET OUTLOOK REPORT + POST-TP LIFECYCLE -->
+        <section class="panel outlook-panel" id="outlookPanel">
+          <div class="panel-header">
+            <div>
+              <h2 class="panel-title" id="outlookTitle">WEEKLY MARKET OUTLOOK — XAUUSD (GOLD)</h2>
+              <div class="outlook-date" id="outlookDate">--</div>
+            </div>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <span class="badge-muted" id="outlookRefNote">Spot XAU/USD aligned</span>
+              <button type="button" class="btn-outline" id="copyOutlookBtn">Copy Report</button>
+            </div>
+          </div>
+
+          <div class="outlook-narrative" id="outlookNarrative">Loading live market outlook...</div>
+
+          <div class="scenarios-grid">
+            <div class="scenario-card bearish">
+              <div class="scenario-title">&#128315; BEARISH SCENARIO</div>
+              <p id="outlookBearish">--</p>
+            </div>
+            <div class="scenario-card bullish">
+              <div class="scenario-title">&#128994; BULLISH SCENARIO</div>
+              <p id="outlookBullish">--</p>
+            </div>
+          </div>
+
+          <div class="outlook-zones-box">
+            <div class="sr-subtitle text-gold">&#128992; KEY MARKET ZONES</div>
+            <div class="outlook-zones-grid" id="outlookZonesGrid"></div>
+          </div>
+
+          <div class="outlook-preferred" id="outlookPreferred">--</div>
+
+          <div class="post-tp-box">
+            <div class="sr-subtitle text-cyan">&#128260; TRADE LIFECYCLE — WHAT HAPPENS AFTER ALL TPs HIT?</div>
+            <div class="post-tp-steps" id="postTpSteps"></div>
+          </div>
+
+          <div class="outlook-disclaimer">This is market analysis for informational purposes only and is not a recommendation or solicitation to invest.</div>
+        </section>
+
+        <!-- SUPPORT / RESISTANCE & PROJECTED HIGH -->
+        <section class="dual-grid">
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">Auto Resistance &amp; Support Zones</h2>
+              <span class="badge-muted">Multi-TF Swings + EMA</span>
+            </div>
+            <div class="sr-section">
+              <div class="sr-subtitle text-red">RESISTANCE (CEILINGS)</div>
+              <div class="sr-list" id="resistanceList"></div>
+            </div>
+            <div class="sr-divider">
+              <span>CURRENT PRICE</span>
+              <span class="mono text-gold" id="srCurrentPrice">--</span>
+            </div>
+            <div class="sr-section">
+              <div class="sr-subtitle text-green">SUPPORT (FLOORS)</div>
+              <div class="sr-list" id="supportList"></div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">Projected High Price It Can Touch</h2>
+              <span class="badge-muted">Upside Map</span>
+            </div>
+            <div class="high-cards" id="projectedHighCards"></div>
+
+            <div class="macro-notes-box">
+              <div class="sr-subtitle text-gold">MACRO &amp; TECHNICAL RATIONALE</div>
+              <ul class="reason-list" id="reasonList"></ul>
+            </div>
+          </div>
+        </section>
+
+        <!-- LIVE PUBLIC NEWS & FOREX FACTORY ECONOMIC CALENDAR -->
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h2 class="panel-title">Forex Factory Calendar &amp; Live Public News</h2>
+              <div class="catalyst-row" id="catalystTags"></div>
+            </div>
+            <div class="segmented small" id="newsFilter">
+              <button data-filter="ALL" class="active">All News</button>
+              <button data-filter="FF">Forex Factory</button>
+              <button data-filter="BEARISH">Bearish</button>
+              <button data-filter="BULLISH">Bullish</button>
+              <button data-filter="IMPACT">High Impact</button>
+            </div>
+          </div>
+
+          <!-- Forex Factory Economic Calendar Strip -->
+          <div class="ff-calendar-box">
+            <div class="ff-cal-head">
+              <span class="sr-subtitle text-gold" style="margin:0;">FOREX FACTORY WEEKLY ECONOMIC CALENDAR (USD &amp; HIGH IMPACT)</span>
+              <a href="https://www.forexfactory.com/calendar" target="_blank" rel="noopener noreferrer" class="ff-link">Open ForexFactory.com &nearr;</a>
+            </div>
+            <div class="ff-events-grid" id="ffCalendarList"></div>
+          </div>
+
+          <div class="news-list" id="newsList"></div>
+        </section>
+      </div>
+
+      <!-- RIGHT COLUMN: SIGNAL SUGGESTIONS + CUSTOM ENTRY CALCULATOR + INDICATORS -->
+      <div class="col-right">
+        <!-- SIGNAL & SUGGESTED ENTRY/SL/TP -->
+        <section class="panel signal-panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Suggested Trade Analysis <span class="tag tag-gold" id="signalModeBadge">SWING</span></h2>
+            <span class="conf-badge mono" id="confidenceBadge">CONF --%</span>
+          </div>
+
+          <div class="bias-banner" id="biasBanner">
+            <div class="bias-main" id="biasTitle">ANALYZING...</div>
+            <div class="bias-sub" id="biasSub">Evaluating candles, macro &amp; news</div>
+          </div>
+
+          <!-- 4-Factor Composite Breakdown -->
+          <div class="factor-grid" id="factorGrid"></div>
+
+          <!-- Plan Switcher (Primary vs Alternative) -->
+          <div class="segmented full" id="planToggle">
+            <button data-plan="primary" class="active">Primary Suggested Plan</button>
+            <button data-plan="alternative">Alternative Plan</button>
+          </div>
+
+          <div class="plan-card" id="planCard">
+            <div class="plan-head">
+              <span class="plan-side-badge" id="planSideBadge">--</span>
+              <span class="plan-name" id="planName">--</span>
+            </div>
+            <div class="plan-fit" id="planFit">--</div>
+
+            <div class="levels-grid">
+              <div class="level-box entry">
+                <div class="lvl-lbl">SUGGESTED ENTRY ZONE</div>
+                <div class="lvl-val mono" id="planEntry">--</div>
+              </div>
+              <div class="level-box sl">
+                <div class="lvl-lbl">STOP-LOSS (SL)</div>
+                <div class="lvl-val mono" id="planSl">--</div>
+              </div>
+              <div class="level-box tp">
+                <div class="lvl-lbl">TP 1 <span class="rr" id="planRr1"></span></div>
+                <div class="lvl-val mono" id="planTp1">--</div>
+              </div>
+              <div class="level-box tp">
+                <div class="lvl-lbl">TP 2 <span class="rr" id="planRr2"></span></div>
+                <div class="lvl-val mono" id="planTp2">--</div>
+              </div>
+              <div class="level-box tp full-span">
+                <div class="lvl-lbl">TP 3 (EXTENDED RUNNER) <span class="rr" id="planRr3"></span></div>
+                <div class="lvl-val mono" id="planTp3">--</div>
+              </div>
+            </div>
+
+            <div class="plan-notes">
+              <div><strong>Trigger:</strong> <span id="planTrigger">--</span></div>
+              <div><strong>Invalidation:</strong> <span id="planInvalidation">--</span></div>
+            </div>
+
+            <div class="plan-btn-row">
+              <button class="btn-outline" id="loadPlanToCalcBtn">Load into Calculator &darr;</button>
+              <button class="btn-gold" type="button" id="trackPlanAlertsBtn">&#128276; Track Plan TPs</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- CUSTOM ENTRY SL / TP CALCULATOR -->
+        <section class="panel calc-panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Custom Entry SL / TP Calculator</h2>
+            <span class="badge-muted" id="calcModeBadge">Swing Sizing</span>
+          </div>
+          <p class="calc-desc">Enter the exact price where you plan to Buy or Sell. The engine calculates structural SL, TP1–TP3, position size, and setup grade.</p>
+
+          <form id="customCalcForm" class="calc-form">
+            <div class="segmented full" id="calcSideToggle">
+              <button type="button" data-side="SELL" class="active side-sell">SELL / SHORT</button>
+              <button type="button" data-side="BUY" class="side-buy">BUY / LONG</button>
+            </div>
+
+            <div class="input-row">
+              <label for="entryPriceInput">Your Planned Entry Price</label>
+              <div class="input-with-btns">
+                <input type="number" step="any" id="entryPriceInput" placeholder="e.g. 3695.00" required />
+                <button type="button" class="mini-btn" id="useCurrentPriceBtn">Now</button>
+                <button type="button" class="mini-btn" id="useSuggestedPriceBtn">Suggested</button>
+              </div>
+            </div>
+
+            <div class="input-cols-3">
+              <div class="input-row">
+                <label for="accountSizeInput">Capital ($)</label>
+                <input type="number" step="any" id="accountSizeInput" value="1000" min="10" required />
+              </div>
+              <div class="input-row">
+                <label for="riskPctInput">Risk (%)</label>
+                <input type="number" step="0.1" id="riskPctInput" value="1.5" min="0.1" max="20" required />
+              </div>
+              <div class="input-row">
+                <label for="leverageInput">Leverage (x)</label>
+                <input type="number" step="1" id="leverageInput" value="5" min="1" max="50" required />
+              </div>
+            </div>
+
+            <button type="submit" class="btn-gold full">Calculate Exact SL, TP &amp; Plot on Chart</button>
+          </form>
+
+          <div id="customResult" class="custom-result hidden"></div>
+        </section>
+
+        <!-- MULTI-COIN TP / SL VOICE & SOUND ALERT CENTER -->
+        <section class="panel alert-panel" id="alertCenterPanel">
+          <div class="panel-header">
+            <h2 class="panel-title">&#128276; TP / SL Voice &amp; Sound Alerts</h2>
+            <select id="alertSoundMode" class="sound-select" title="Choose voice or sound mode">
+              <option value="both">&#128266; Voice + Chime</option>
+              <option value="voice">&#128483; Voice Only</option>
+              <option value="chime">&#127925; Chime Only</option>
+              <option value="mute">&#128263; Visual Only</option>
+            </select>
+          </div>
+
+          <div class="alert-test-row">
+            <button type="button" class="mini-btn" id="testAlmostHitBtn">&#9203; Test Almost Hit</button>
+            <button type="button" class="mini-btn" id="testTpHitBtn">&#9989; Test TP Hit</button>
+            <button type="button" class="mini-btn" id="testTpSuccessBtn">&#127942; Test Hit Success</button>
+            <button type="button" class="mini-btn" id="enableDesktopNotifBtn">Enable Desktop Popups</button>
+          </div>
+
+          <form id="addAlertForm" class="alert-form">
+            <div class="alert-form-row">
+              <div class="input-row">
+                <label for="alertCoinInput">Coin (BTC, GOLD, ETH...)</label>
+                <input type="text" id="alertCoinInput" value="BTCUSDT" placeholder="BTCUSDT or GOLD" required />
+              </div>
+              <div class="input-row">
+                <label for="alertSideSelect">Side</label>
+                <select id="alertSideSelect">
+                  <option value="SELL">SELL / SHORT</option>
+                  <option value="BUY">BUY / LONG</option>
+                </select>
+              </div>
+              <div class="input-row">
+                <label for="alertAlmostPctInput">Almost Hit (%)</label>
+                <input type="number" step="0.05" id="alertAlmostPctInput" value="0.35" min="0.05" max="5" />
+              </div>
+            </div>
+
+            <div class="alert-form-targets">
+              <input type="number" step="any" id="alertTp1Input" placeholder="TP1 *" required />
+              <input type="number" step="any" id="alertTp2Input" placeholder="TP2 (opt)" />
+              <input type="number" step="any" id="alertTp3Input" placeholder="TP3 (opt)" />
+              <input type="number" step="any" id="alertSlInput" placeholder="SL (opt)" />
+            </div>
+
+            <button type="submit" class="btn-outline full">+ Arm Voice &amp; Sound Alert</button>
+          </form>
+
+          <div class="armed-list" id="armedAlertsList"></div>
+
+          <div class="alert-hist-box">
+            <div class="sr-subtitle text-gold" style="margin-bottom:4px;">RECENT TRIGGERED NOTIFICATIONS</div>
+            <div class="alert-hist-list" id="alertHistoryList"></div>
+          </div>
+        </section>
+
+        <!-- TECHNICAL INDICATORS SNAPSHOT -->
+        <section class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Candle &amp; Indicator Telemetry</h2>
+            <span class="badge-muted" id="indTfBadge">4H + 1D</span>
+          </div>
+          <div class="ind-grid" id="indicatorGrid"></div>
+        </section>
+      </div>
+    </main>
+
+    <footer class="footer">
+      <div>AUREUS Signal Terminal &middot; Live feeds from Binance, Bybit, COMEX/Yahoo Macro &amp; Public News RSS.</div>
+      <div>Educational &amp; analytical tool only. Not financial advice. Trade with strict risk management.</div>
+    </footer>
+  </div>
+
+  <script src="/static/alerts.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
