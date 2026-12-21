@@ -29,18 +29,19 @@
         <div class="control-group">
           <label for="exchangeSelect">Exchange / Feed</label>
           <select id="exchangeSelect">
+            <option value="spot_xau">Spot Gold (XAU/USD Live)</option>
             <option value="binance">Binance (PAXG/USDT)</option>
             <option value="bybit">Bybit (PAXG/USDT)</option>
             <option value="bybit_xaut">Bybit (XAUT/USDT)</option>
-            <option value="gold_fiat">Gold Fiat (COMEX GC=F)</option>
+            <option value="gold_fiat">COMEX Futures (GC=F)</option>
           </select>
         </div>
 
         <div class="control-group">
           <label>Trading Mode</label>
           <div class="segmented" id="modeToggle">
-            <button data-value="swing" class="active">Swing</button>
-            <button data-value="intraday" class="mode-intraday">Intraday</button>
+            <button data-value="intraday" class="active mode-intraday">Intraday / Scalp</button>
+            <button data-value="swing">Swing</button>
           </div>
         </div>
 
@@ -55,10 +56,11 @@
         <div class="control-group">
           <label>Timeframe</label>
           <div class="segmented" id="tfToggle">
+            <button data-value="1m">1m</button>
             <button data-value="5m">5m</button>
-            <button data-value="15m">15m</button>
+            <button data-value="15m" class="active">15m</button>
             <button data-value="1h">1H</button>
-            <button data-value="4h" class="active">4H</button>
+            <button data-value="4h">4H</button>
             <button data-value="1d">1D</button>
           </div>
         </div>
@@ -94,7 +96,7 @@
     <section class="live-gold-banner" id="liveGoldBanner">
       <div class="live-gold-hero">
         <div class="live-pill-row">
-          <span class="live-badge"><span class="pulse-dot"></span> LIVE GOLD SPOT (XAU/USD)</span>
+          <span class="live-badge"><span class="pulse-dot"></span> <span id="liveHeroLabel">LIVE GOLD SPOT (XAU/USD)</span></span>
           <span class="market-status-pill" id="forexMarketStatus">--</span>
           <span class="live-clock mono" id="liveTickClock">--:--:-- UTC</span>
         </div>
@@ -268,11 +270,13 @@
               <div class="chart-ohlc mono" id="chartOhlc">Hover over candles to inspect OHLCV</div>
             </div>
             <div class="chart-toggles">
-              <label class="toggle-chip"><input type="checkbox" id="chkPatterns" checked /> Pattern Shapes</label>
-              <label class="toggle-chip"><input type="checkbox" id="chkStructure" checked /> BOS / CHoCH</label>
-              <label class="toggle-chip"><input type="checkbox" id="chkPath" checked /> Projected Path</label>
+              <label class="toggle-chip"><input type="checkbox" id="chkTpSl" checked /> TP / SL &amp; Live</label>
+              <label class="toggle-chip"><input type="checkbox" id="chkVp" checked /> Vol Profile</label>
+              <label class="toggle-chip"><input type="checkbox" id="chkPatterns" checked /> Patterns</label>
+              <label class="toggle-chip"><input type="checkbox" id="chkStructure" checked /> BOS/CHoCH</label>
               <label class="toggle-chip"><input type="checkbox" id="chkEmas" checked /> EMAs</label>
-              <label class="toggle-chip"><input type="checkbox" id="chkVwap" /> VWAP</label>
+              <label class="toggle-chip"><input type="checkbox" id="chkVwap" checked /> VWAP</label>
+              <label class="toggle-chip"><input type="checkbox" id="chkPath" /> Path</label>
             </div>
           </div>
 
@@ -281,11 +285,46 @@
             <div class="pattern-proof-head">
               <span class="tag tag-gold" id="patternDirTag">ANALYZING</span>
               <strong id="patternName">Detecting Chart Pattern &amp; Market Structure...</strong>
+              <span class="vp-poc-pill mono" id="vpPocBadge">POC: --</span>
             </div>
-            <div class="pattern-proof-desc" id="patternSummary">Scanning swing highs/lows, Head &amp; Shoulders, Double Top/Bottom, Channels, and BOS/CHoCH shifts...</div>
+            <div class="pattern-proof-desc" id="patternSummary">Scanning 15m scalping structure, Volume Profile POC, Stoch RSI, MACD &amp; RSI...</div>
           </div>
 
-          <div id="chartContainer" class="chart-box"></div>
+          <!-- Main Candlestick Chart + Volume Profile (VPVR) Canvas Overlay -->
+          <div class="chart-stage">
+            <div id="chartContainer" class="chart-box"></div>
+            <canvas id="vpCanvas" class="vp-canvas"></canvas>
+          </div>
+
+          <!-- Synchronized Indicator Sub-Panes: RSI, MACD, Stoch RSI -->
+          <div class="subpane-stack">
+            <div class="subpane-box" id="rsiPaneWrap">
+              <div class="subpane-head">
+                <span class="subpane-label">RSI (14)</span>
+                <span class="mono subpane-val" id="rsiLiveVal">--</span>
+                <span class="subpane-hint">OB 70 &middot; OS 30</span>
+              </div>
+              <div id="rsiChartContainer" class="subpane-chart"></div>
+            </div>
+
+            <div class="subpane-box" id="macdPaneWrap">
+              <div class="subpane-head">
+                <span class="subpane-label">MACD (12, 26, 9)</span>
+                <span class="mono subpane-val" id="macdLiveVal">--</span>
+                <span class="subpane-hint">Blue: MACD &middot; Orange: Signal</span>
+              </div>
+              <div id="macdChartContainer" class="subpane-chart"></div>
+            </div>
+
+            <div class="subpane-box" id="stochPaneWrap">
+              <div class="subpane-head">
+                <span class="subpane-label">Stoch RSI (14, 14, 3, 3)</span>
+                <span class="mono subpane-val" id="stochLiveVal">--</span>
+                <span class="subpane-hint">Cyan: %K &middot; Amber: %D &middot; 80 / 20</span>
+              </div>
+              <div id="stochChartContainer" class="subpane-chart"></div>
+            </div>
+          </div>
         </section>
 
         <!-- TEMPLATE-STYLE MARKET OUTLOOK REPORT + POST-TP LIFECYCLE -->

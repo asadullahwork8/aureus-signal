@@ -40,9 +40,10 @@ def ema_series(closes: List[float], period: int) -> List[Optional[float]]:
     return out
 
 
-def rsi_calc(closes: List[float], period: int = 14) -> Optional[float]:
+def rsi_series(closes: List[float], period: int = 14) -> List[Optional[float]]:
+    out: List[Optional[float]] = [None] * len(closes)
     if len(closes) < period + 1:
-        return None
+        return out
     gains, losses = [], []
     for i in range(1, len(closes)):
         d = closes[i] - closes[i - 1]
@@ -50,32 +51,186 @@ def rsi_calc(closes: List[float], period: int = 14) -> Optional[float]:
         losses.append(max(-d, 0.0))
     avg_g = sum(gains[:period]) / period
     avg_l = sum(losses[:period]) / period
+    out[period] = 100.0 if avg_l == 0 else round(100.0 - (100.0 / (1.0 + avg_g / avg_l)), 2)
     for i in range(period, len(gains)):
         avg_g = (avg_g * (period - 1) + gains[i]) / period
         avg_l = (avg_l * (period - 1) + losses[i]) / period
-    if avg_l == 0:
-        return 100.0
-    rs = avg_g / avg_l
-    return round(100.0 - (100.0 / (1.0 + rs)), 2)
+        out[i + 1] = 100.0 if avg_l == 0 else round(100.0 - (100.0 / (1.0 + avg_g / avg_l)), 2)
+    return out
+
+
+def rsi_calc(closes: List[float], period: int = 14) -> Optional[float]:
+    s = rsi_series(closes, period)
+    return s[-1] if s else None
+
+
+def macd_series(closes: List[float]) -> Dict[str, List[Optional[float]]]:
+    n = len(closes)
+    macd_out: List[Optional[float]] = [None] * n
+    sig_out: List[Optional[float]] = [None] * n
+    hist_out: List[Optional[float]] = [None] * n
+    if n < 35:
+        return {"macd": macd_out, "signal": sig_out, "histogram": hist_out}
+    e12 = ema_series(closes, 12)
+    e26 = ema_series(closes, 26)
+    valid_idx = [i for i in range(n) if e12[i] is not None and e26[i] is not None]
+    macd_vals = [e12[i] - e26[i] for i in valid_idx]
+    sig_vals = ema_series(macd_vals, 9)
+    for k, orig_i in enumerate(valid_idx):
+        m = macd_vals[k]
+        s = sig_vals[k]
+        macd_out[orig_i] = round(m, 4)
+        if s is not None:
+            sig_out[orig_i] = round(s, 4)
+            hist_out[orig_i] = round(m - s, 4)
+    return {"macd": macd_out, "signal": sig_out, "histogram": hist_out}
 
 
 def macd_calc(closes: List[float]) -> Dict[str, Optional[float]]:
-    if len(closes) < 35:
-        return {"macd": None, "signal": None, "histogram": None}
-    e12 = ema_series(closes, 12)
-    e26 = ema_series(closes, 26)
-    macd_line = [e12[i] - e26[i] for i in range(len(closes)) if e12[i] is not None and e26[i] is not None]
-    if len(macd_line) < 9:
-        return {"macd": None, "signal": None, "histogram": None}
-    sig_series = ema_series(macd_line, 9)
-    m = macd_line[-1]
-    s = sig_series[-1]
-    if s is None:
-        return {"macd": None, "signal": None, "histogram": None}
+    ms = macd_series(closes)
     return {
-        "macd": round(m, 4),
-        "signal": round(s, 4),
-        "histogram": round(m - s, 4),
+        "macd": ms["macd"][-1] if ms["macd"] else None,
+        "signal": ms["signal"][-1] if ms["signal"] else None,
+        "histogram": ms["histogram"][-1] if ms["histogram"] else None,
+    }
+
+
+def stoch_rsi_series(
+    closes: List[float],
+    rsi_period: int = 14,
+    stoch_period: int = 14,
+    k_smooth: int = 3,
+    d_smooth: int = 3,
+) -> Dict[str, Any]:
+    n = len(closes)
+    k_out: List[Optional[float]] = [None] * n
+    d_out: List[Optional[float]] = [None] * n
+    r_arr = rsi_series(closes, rsi_period)
+    raw_stoch: List[Optional[float]] = [None] * n
+    for i in range(n):
+        if r_arr[i] is None or i < rsi_period + stoch_period - 1:
+            continue
+        win = [r_arr[j] for j in range(i - stoch_period + 1, i + 1) if r_arr[j] is not None]
+        if len(win) < stoch_period:
+            continue
+        lo, hi = min(win), max(win)
+        raw_stoch[i] = 50.0 if hi == lo else ((r_arr[i] - lo) / (hi - lo)) * 100.0
+
+    # Smooth %K (SMA of raw_stoch)
+    for i in range(n):
+        if raw_stoch[i] is None:
+            continue
+        win = [raw_stoch[j] for j in range(max(0, i - k_smooth + 1), i + 1) if raw_stoch[j] is not None]
+        if len(win) == k_smooth:
+            k_out[i] = round(sum(win) / k_smooth, 2)
+
+    # Smooth %D (SMA of %K)
+    for i in range(n):
+        if k_out[i] is None:
+            continue
+        win = [k_out[j] for j in range(max(0, i - d_smooth + 1), i + 1) if k_out[j] is not None]
+        if len(win) == d_smooth:
+            d_out[i] = round(sum(win) / d_smooth, 2)
+
+    return {
+        "k": k_out,
+        "d": d_out,
+        "latest_k": k_out[-1] if k_out else None,
+        "latest_d": d_out[-1] if d_out else None,
+    }
+
+
+def volume_profile_calc(candles: List[Dict[str, Any]], num_bins: int = 24) -> Dict[str, Any]:
+    """
+    Compute Visible Range Volume Profile (VPVR) with POC (Point of Control),
+    VAH (Value Area High), and VAL (Value Area Low).
+    """
+    recent = candles[-160:] if len(candles) > 160 else candles
+    if not recent:
+        return {"bins": [], "poc": None, "vah": None, "val": None}
+    cur = recent[-1]["close"]
+    lo = min(c["low"] for c in recent)
+    hi = max(c["high"] for c in recent)
+    if hi <= lo:
+        return {"bins": [], "poc": _r(cur, cur), "vah": _r(cur, cur), "val": _r(cur, cur)}
+
+    step = (hi - lo) / num_bins
+    bins = [
+        {
+            "price_low": lo + i * step,
+            "price_high": lo + (i + 1) * step,
+            "price_mid": lo + (i + 0.5) * step,
+            "buy_vol": 0.0,
+            "sell_vol": 0.0,
+            "total_vol": 0.0,
+        }
+        for i in range(num_bins)
+    ]
+
+    for c in recent:
+        vol = c.get("volume", 0.0)
+        if vol <= 0:
+            vol = max(abs(c["high"] - c["low"]), cur * 0.0002)
+        c_lo, c_hi = c["low"], c["high"]
+        is_bull = c["close"] >= c["open"]
+        i_start = max(0, min(num_bins - 1, int((c_lo - lo) / step)))
+        i_end = max(0, min(num_bins - 1, int((c_hi - lo) / step)))
+        span = max(1, i_end - i_start + 1)
+        per_bin = vol / span
+        for idx in range(i_start, i_end + 1):
+            if is_bull:
+                bins[idx]["buy_vol"] += per_bin * 0.65
+                bins[idx]["sell_vol"] += per_bin * 0.35
+            else:
+                bins[idx]["sell_vol"] += per_bin * 0.65
+                bins[idx]["buy_vol"] += per_bin * 0.35
+            bins[idx]["total_vol"] += per_bin
+
+    max_vol = max((b["total_vol"] for b in bins), default=1.0) or 1.0
+    total_all = sum(b["total_vol"] for b in bins) or 1.0
+    poc_idx = max(range(num_bins), key=lambda i: bins[i]["total_vol"])
+
+    # Value Area (70% volume around POC)
+    va_set = {poc_idx}
+    va_vol = bins[poc_idx]["total_vol"]
+    left_i, right_i = poc_idx - 1, poc_idx + 1
+    while va_vol / total_all < 0.70 and (left_i >= 0 or right_i < num_bins):
+        lv = bins[left_i]["total_vol"] if left_i >= 0 else -1
+        rv = bins[right_i]["total_vol"] if right_i < num_bins else -1
+        if rv >= lv and right_i < num_bins:
+            va_set.add(right_i)
+            va_vol += rv
+            right_i += 1
+        elif left_i >= 0:
+            va_set.add(left_i)
+            va_vol += lv
+            left_i -= 1
+        else:
+            break
+
+    vah = bins[max(va_set)]["price_high"]
+    val = bins[min(va_set)]["price_low"]
+    poc = bins[poc_idx]["price_mid"]
+
+    out_bins = []
+    for i, b in enumerate(bins):
+        out_bins.append({
+            "price_low": _r(b["price_low"], cur),
+            "price_high": _r(b["price_high"], cur),
+            "price_mid": _r(b["price_mid"], cur),
+            "buy_vol": round(b["buy_vol"], 2),
+            "sell_vol": round(b["sell_vol"], 2),
+            "total_vol": round(b["total_vol"], 2),
+            "pct_of_max": round((b["total_vol"] / max_vol) * 100.0, 1),
+            "is_poc": i == poc_idx,
+            "in_va": i in va_set,
+        })
+
+    return {
+        "bins": out_bins,
+        "poc": _r(poc, cur),
+        "vah": _r(vah, cur),
+        "val": _r(val, cur),
     }
 
 
@@ -488,9 +643,20 @@ def analyze_market(
     ema200 = e200_arr[-1]
     vwap_val = vwap_arr[-1] if vwap_arr else None
 
-    rsi_val = rsi_calc(closes, 14)
-    macd_val = macd_calc(closes)
-    atr_val = atr_calc(candles, 14) or (current_price * (0.002 if is_intraday else 0.008))
+    rsi_arr = rsi_series(closes, 14)
+    macd_arr = macd_series(closes)
+    stoch_arr = stoch_rsi_series(closes, 14, 14, 3, 3)
+    vp = volume_profile_calc(candles, num_bins=24)
+
+    rsi_val = rsi_arr[-1] if rsi_arr else None
+    macd_val = {
+        "macd": macd_arr["macd"][-1] if macd_arr["macd"] else None,
+        "signal": macd_arr["signal"][-1] if macd_arr["signal"] else None,
+        "histogram": macd_arr["histogram"][-1] if macd_arr["histogram"] else None,
+    }
+    stoch_k = stoch_arr["latest_k"]
+    stoch_d = stoch_arr["latest_d"]
+    atr_val = atr_calc(candles, 14) or (current_price * (0.0014 if is_intraday else 0.008))
     bb = bollinger_calc(closes, 20, 2.0)
 
     vol_sma20 = sum(vols[-20:]) / min(len(vols), 20) if vols else 0
@@ -589,21 +755,30 @@ def analyze_market(
                 tech_score += 15 if current_price > ema20_1h else -15
         tech_score = max(-100.0, min(100.0, tech_score))
 
-        # Intraday Momentum (25%): Fast RSI + MACD + 1H RSI
+        # Intraday / 15m Scalping Momentum (25%): Fast RSI + MACD + Stoch RSI + 1H RSI
         mom_score = 0.0
         if rsi_val is not None:
-            if rsi_val >= 58:
-                mom_score += 40
+            if rsi_val >= 56:
+                mom_score += 32
             elif rsi_val >= 50:
-                mom_score += 15
-            elif rsi_val <= 42:
-                mom_score -= 40
+                mom_score += 12
+            elif rsi_val <= 44:
+                mom_score -= 32
             else:
-                mom_score -= 15
+                mom_score -= 12
         if macd_val["histogram"] is not None:
-            mom_score += 35 if macd_val["histogram"] > 0 else -35
+            mom_score += 28 if macd_val["histogram"] > 0 else -28
+        if stoch_k is not None and stoch_d is not None:
+            if stoch_k > stoch_d and stoch_k < 80:
+                mom_score += 24
+            elif stoch_k < stoch_d and stoch_k > 20:
+                mom_score -= 24
+            elif stoch_k <= 20:
+                mom_score += 14
+            elif stoch_k >= 80:
+                mom_score -= 14
         if rsi_1h is not None:
-            mom_score += 25 if rsi_1h >= 52 else (-25 if rsi_1h <= 48 else 0)
+            mom_score += 16 if rsi_1h >= 52 else (-16 if rsi_1h <= 48 else 0)
         mom_score = max(-100.0, min(100.0, mom_score))
 
         weights = {"technical": 0.45, "momentum": 0.25, "macro_derivatives": 0.15, "news_sentiment": 0.15}
@@ -728,13 +903,15 @@ def analyze_market(
             },
         }
 
-    # --- SUGGESTED TRADE PLANS (MODE-AWARE ENTRY, SL, TP1/TP2/TP3) ---
+    # --- SUGGESTED TRADE PLANS (15m FAST SCALPING vs MULTI-DAY SWING) ---
     if is_intraday:
-        sl_buffer = max(atr_val * 1.45, (atr_1h or atr_val) * 0.75, current_price * 0.0018)
-        min_risk = current_price * 0.0015
-        confirm_tf = "5m/15m"
-        inv_tf = "1H"
-        mode_tag = "Intraday (Same-Day)"
+        # Fast-hitting 15m/5m/1m scalping parameters — tight entry near live price & quick TPs!
+        scalp_atr = max(atr_val, current_price * 0.0009)
+        sl_buffer = max(scalp_atr * 1.25, current_price * 0.0011)
+        min_risk = max(scalp_atr * 0.9, current_price * 0.0009)
+        confirm_tf = "1m/5m" if timeframe in ("1m", "5m") else "5m/15m"
+        inv_tf = "15m"
+        mode_tag = f"15m Scalp ({timeframe.upper()})" if timeframe == "15m" else f"Scalp ({timeframe.upper()})"
     else:
         swing_atr = max(daily_atr or atr_val, current_price * 0.008)
         sl_buffer = max(atr_val * 1.4, swing_atr * 0.55)
@@ -744,24 +921,36 @@ def analyze_market(
         mode_tag = "Swing (Multi-Day)"
 
     if bias == "BEARISH" or (bias == "NEUTRAL" and composite < 0):
-        entry_low = _r(r1 - sl_buffer * 0.30, current_price)
-        entry_high = _r(r1 + sl_buffer * 0.25, current_price)
-        entry_mid = _r((entry_low + entry_high) / 2.0, current_price)
-        sl_price = _r(max(entry_high + sl_buffer * 0.85, r1 + sl_buffer), current_price)
-        risk = max(sl_price - entry_mid, min_risk)
+        if is_intraday:
+            # Keep scalp entry close to live price (micro pullback toward EMA9/21/VWAP/R1, capped at 0.85*ATR)
+            anchor_sell = min(r1, current_price + scalp_atr * 0.65)
+            entry_low = _r(max(current_price, anchor_sell - scalp_atr * 0.25), current_price)
+            entry_high = _r(anchor_sell + scalp_atr * 0.20, current_price)
+            entry_mid = _r((entry_low + entry_high) / 2.0, current_price)
+            sl_price = _r(entry_mid + sl_buffer, current_price)
+            risk = max(sl_price - entry_mid, min_risk)
+            tp1 = _r(entry_mid - risk * 1.15, current_price)
+            tp2 = _r(entry_mid - risk * 1.95, current_price)
+            tp3 = _r(entry_mid - risk * 2.85, current_price)
+        else:
+            entry_low = _r(r1 - sl_buffer * 0.30, current_price)
+            entry_high = _r(r1 + sl_buffer * 0.25, current_price)
+            entry_mid = _r((entry_low + entry_high) / 2.0, current_price)
+            sl_price = _r(max(entry_high + sl_buffer * 0.85, r1 + sl_buffer), current_price)
+            risk = max(sl_price - entry_mid, min_risk)
 
-        tp1 = _r(min(s1, entry_mid - risk * 1.25), current_price)
-        tp2 = _r(min(s2, entry_mid - risk * 2.1), current_price)
-        tp3 = _r(min(s3, entry_mid - risk * 3.1), current_price)
-        if tp2 >= tp1:
-            tp2 = _r(entry_mid - risk * 2.15, current_price)
-        if tp3 >= tp2:
-            tp3 = _r(entry_mid - risk * 3.2, current_price)
+            tp1 = _r(min(s1, entry_mid - risk * 1.25), current_price)
+            tp2 = _r(min(s2, entry_mid - risk * 2.1), current_price)
+            tp3 = _r(min(s3, entry_mid - risk * 3.1), current_price)
+            if tp2 >= tp1:
+                tp2 = _r(entry_mid - risk * 2.15, current_price)
+            if tp3 >= tp2:
+                tp3 = _r(entry_mid - risk * 3.2, current_price)
 
         primary_plan = {
-            "title": f"{mode_tag}: Sell / Short on Rally into R1",
+            "title": f"{mode_tag}: Fast Scalp Sell (Quick TPs)" if is_intraday else f"{mode_tag}: Sell / Short on Rally into R1",
             "side": "SELL",
-            "market_fit": f"{mode_tag} · Futures Short / Forex Sell",
+            "market_fit": f"{mode_tag} · Fast Execution (15m Scalping)" if is_intraday else f"{mode_tag} · Futures Short / Forex Sell",
             "entry_zone": [entry_low, entry_high],
             "entry_mid": entry_mid,
             "stop_loss": sl_price,
@@ -771,23 +960,23 @@ def analyze_market(
             "rr_tp1": round((entry_mid - tp1) / risk, 2),
             "rr_tp2": round((entry_mid - tp2) / risk, 2),
             "rr_tp3": round((entry_mid - tp3) / risk, 2),
-            "invalidation": f"{inv_tf} candle close above {sl_price} invalidates this short setup.",
-            "trigger": f"Wait for a {confirm_tf} bearish rejection wick or engulfing candle inside the Entry Zone (close position before rollover in Intraday).",
+            "invalidation": f"{inv_tf} candle close above {sl_price} invalidates this scalp short.",
+            "trigger": (
+                f"Enter on {confirm_tf} bearish rejection / Stoch RSI cross down near {entry_mid} (fast TP1 within 1–3 candles)."
+                if is_intraday
+                else f"Wait for a {confirm_tf} bearish rejection wick or engulfing candle inside the Entry Zone."
+            ),
         }
 
-        bd_entry = _r(s1 - sl_buffer * 0.15, current_price)
-        bd_sl = _r(s1 + sl_buffer * 0.90, current_price)
+        bd_entry = _r((current_price - scalp_atr * 0.35) if is_intraday else (s1 - sl_buffer * 0.15), current_price)
+        bd_sl = _r(bd_entry + sl_buffer, current_price)
         bd_risk = max(bd_sl - bd_entry, min_risk)
-        bd_tp1 = _r(min(s2, bd_entry - bd_risk * 1.3), current_price)
-        bd_tp2 = _r(min(s3, bd_entry - bd_risk * 2.2), current_price)
-        bd_tp3 = _r(bd_entry - bd_risk * 3.1, current_price)
-        if bd_tp2 >= bd_tp1:
-            bd_tp2 = _r(bd_entry - bd_risk * 2.2, current_price)
-        if bd_tp3 >= bd_tp2:
-            bd_tp3 = _r(bd_entry - bd_risk * 3.1, current_price)
+        bd_tp1 = _r(bd_entry - bd_risk * (1.15 if is_intraday else 1.3), current_price)
+        bd_tp2 = _r(bd_entry - bd_risk * (1.95 if is_intraday else 2.2), current_price)
+        bd_tp3 = _r(bd_entry - bd_risk * (2.85 if is_intraday else 3.1), current_price)
 
         alt_plan = {
-            "title": f"{mode_tag}: Breakdown Sell Below S1",
+            "title": f"{mode_tag}: Breakdown Scalp Below Support",
             "side": "SELL",
             "market_fit": f"{mode_tag} · Momentum Breakdown Short",
             "entry_zone": [_r(bd_entry - sl_buffer * 0.15, current_price), bd_entry],
@@ -799,28 +988,39 @@ def analyze_market(
             "rr_tp1": round((bd_entry - bd_tp1) / bd_risk, 2),
             "rr_tp2": round((bd_entry - bd_tp2) / bd_risk, 2),
             "rr_tp3": round((bd_entry - bd_tp3) / bd_risk, 2),
-            "invalidation": f"Fast reclaim back above {s1} flags a stop-hunt fakeout.",
-            "trigger": f"Enter ONLY after a confirmed {'15m' if is_intraday else '4H'} candle closes below {s1} and rejects on retest.",
+            "invalidation": f"Fast reclaim back above {bd_sl} flags a stop-hunt fakeout.",
+            "trigger": f"Enter after a confirmed {'5m/15m' if is_intraday else '4H'} candle closes below {bd_entry}.",
         }
     else:
-        entry_low = _r(s1 - sl_buffer * 0.25, current_price)
-        entry_high = _r(s1 + sl_buffer * 0.30, current_price)
-        entry_mid = _r((entry_low + entry_high) / 2.0, current_price)
-        sl_price = _r(min(entry_low - sl_buffer * 0.85, s1 - sl_buffer), current_price)
-        risk = max(entry_mid - sl_price, min_risk)
+        if is_intraday:
+            anchor_buy = max(s1, current_price - scalp_atr * 0.65)
+            entry_high = _r(min(current_price, anchor_buy + scalp_atr * 0.25), current_price)
+            entry_low = _r(anchor_buy - scalp_atr * 0.20, current_price)
+            entry_mid = _r((entry_low + entry_high) / 2.0, current_price)
+            sl_price = _r(entry_mid - sl_buffer, current_price)
+            risk = max(entry_mid - sl_price, min_risk)
+            tp1 = _r(entry_mid + risk * 1.15, current_price)
+            tp2 = _r(entry_mid + risk * 1.95, current_price)
+            tp3 = _r(entry_mid + risk * 2.85, current_price)
+        else:
+            entry_low = _r(s1 - sl_buffer * 0.25, current_price)
+            entry_high = _r(s1 + sl_buffer * 0.30, current_price)
+            entry_mid = _r((entry_low + entry_high) / 2.0, current_price)
+            sl_price = _r(min(entry_low - sl_buffer * 0.85, s1 - sl_buffer), current_price)
+            risk = max(entry_mid - sl_price, min_risk)
 
-        tp1 = _r(max(r1, entry_mid + risk * 1.3), current_price)
-        tp2 = _r(max(r2, entry_mid + risk * 2.15), current_price)
-        tp3 = _r(max(r3, entry_mid + risk * 3.15), current_price)
-        if tp2 <= tp1:
-            tp2 = _r(entry_mid + risk * 2.15, current_price)
-        if tp3 <= tp2:
-            tp3 = _r(entry_mid + risk * 3.2, current_price)
+            tp1 = _r(max(r1, entry_mid + risk * 1.3), current_price)
+            tp2 = _r(max(r2, entry_mid + risk * 2.15), current_price)
+            tp3 = _r(max(r3, entry_mid + risk * 3.15), current_price)
+            if tp2 <= tp1:
+                tp2 = _r(entry_mid + risk * 2.15, current_price)
+            if tp3 <= tp2:
+                tp3 = _r(entry_mid + risk * 3.2, current_price)
 
         primary_plan = {
-            "title": f"{mode_tag}: Buy / Long on Pullback to S1",
+            "title": f"{mode_tag}: Fast Scalp Buy (Quick TPs)" if is_intraday else f"{mode_tag}: Buy / Long on Pullback to S1",
             "side": "BUY",
-            "market_fit": f"{mode_tag} · Spot & Futures Long",
+            "market_fit": f"{mode_tag} · Fast Execution (15m Scalping)" if is_intraday else f"{mode_tag} · Spot & Futures Long",
             "entry_zone": [entry_low, entry_high],
             "entry_mid": entry_mid,
             "stop_loss": sl_price,
@@ -830,23 +1030,23 @@ def analyze_market(
             "rr_tp1": round((tp1 - entry_mid) / risk, 2),
             "rr_tp2": round((tp2 - entry_mid) / risk, 2),
             "rr_tp3": round((tp3 - entry_mid) / risk, 2),
-            "invalidation": f"{inv_tf} candle close below {sl_price} breaks bullish structure.",
-            "trigger": f"Wait for a {confirm_tf} bullish hammer or rejection wick inside the Support Zone.",
+            "invalidation": f"{inv_tf} candle close below {sl_price} invalidates this scalp long.",
+            "trigger": (
+                f"Enter on {confirm_tf} bullish bounce / Stoch RSI cross up near {entry_mid} (fast TP1 within 1–3 candles)."
+                if is_intraday
+                else f"Wait for a {confirm_tf} bullish hammer or rejection wick inside the Support Zone."
+            ),
         }
 
-        bo_entry = _r(r1 + sl_buffer * 0.15, current_price)
-        bo_sl = _r(r1 - sl_buffer * 0.90, current_price)
+        bo_entry = _r((current_price + scalp_atr * 0.35) if is_intraday else (r1 + sl_buffer * 0.15), current_price)
+        bo_sl = _r(bo_entry - sl_buffer, current_price)
         bo_risk = max(bo_entry - bo_sl, min_risk)
-        bo_tp1 = _r(max(r2, bo_entry + bo_risk * 1.35), current_price)
-        bo_tp2 = _r(max(r3, bo_entry + bo_risk * 2.25), current_price)
-        bo_tp3 = _r(bo_entry + bo_risk * 3.2, current_price)
-        if bo_tp2 <= bo_tp1:
-            bo_tp2 = _r(bo_entry + bo_risk * 2.25, current_price)
-        if bo_tp3 <= bo_tp2:
-            bo_tp3 = _r(bo_entry + bo_risk * 3.2, current_price)
+        bo_tp1 = _r(bo_entry + bo_risk * (1.15 if is_intraday else 1.35), current_price)
+        bo_tp2 = _r(bo_entry + bo_risk * (1.95 if is_intraday else 2.25), current_price)
+        bo_tp3 = _r(bo_entry + bo_risk * (2.85 if is_intraday else 3.2), current_price)
 
         alt_plan = {
-            "title": f"{mode_tag}: Breakout Long Above R1",
+            "title": f"{mode_tag}: Breakout Scalp Above Resistance",
             "side": "BUY",
             "market_fit": f"{mode_tag} · Momentum Breakout Long",
             "entry_zone": [bo_entry, _r(bo_entry + sl_buffer * 0.15, current_price)],
@@ -858,16 +1058,39 @@ def analyze_market(
             "rr_tp1": round((bo_tp1 - bo_entry) / bo_risk, 2),
             "rr_tp2": round((bo_tp2 - bo_entry) / bo_risk, 2),
             "rr_tp3": round((bo_tp3 - bo_entry) / bo_risk, 2),
-            "invalidation": f"Drop back below {r1} signals a bull trap.",
-            "trigger": f"Enter after a high-volume {'15m' if is_intraday else '4H'} candle closes above {r1} and holds on retest.",
+            "invalidation": f"Drop back below {bo_sl} signals a bull trap.",
+            "trigger": f"Enter after a high-volume {'5m/15m' if is_intraday else '4H'} candle closes above {bo_entry}.",
         }
 
-    # Build chart overlays aligned with candle timestamps
+    # Build chart overlays & sub-pane indicator series aligned with candle timestamps
+    visible_offset = max(0, len(candles) - 180)
     chart_emas = {
-        "ema20": [{"time": candles[i]["time"], "value": _r(e20_arr[i], current_price)} for i in range(len(candles)) if e20_arr[i] is not None],
-        "ema50": [{"time": candles[i]["time"], "value": _r(e50_arr[i], current_price)} for i in range(len(candles)) if e50_arr[i] is not None],
-        "ema200": [{"time": candles[i]["time"], "value": _r(e200_arr[i], current_price)} for i in range(len(candles)) if e200_arr[i] is not None],
-        "vwap": [{"time": candles[i]["time"], "value": _r(vwap_arr[i], current_price)} for i in range(len(candles)) if vwap_arr[i] is not None],
+        "ema20": [{"time": candles[i]["time"], "value": _r(e20_arr[i], current_price)} for i in range(visible_offset, len(candles)) if e20_arr[i] is not None],
+        "ema50": [{"time": candles[i]["time"], "value": _r(e50_arr[i], current_price)} for i in range(visible_offset, len(candles)) if e50_arr[i] is not None],
+        "ema200": [{"time": candles[i]["time"], "value": _r(e200_arr[i], current_price)} for i in range(visible_offset, len(candles)) if e200_arr[i] is not None],
+        "vwap": [{"time": candles[i]["time"], "value": _r(vwap_arr[i], current_price)} for i in range(visible_offset, len(candles)) if vwap_arr[i] is not None],
+    }
+
+    chart_indicators = {
+        "rsi": [{"time": candles[i]["time"], "value": rsi_arr[i]} for i in range(visible_offset, len(candles)) if rsi_arr[i] is not None],
+        "macd": {
+            "macd": [{"time": candles[i]["time"], "value": macd_arr["macd"][i]} for i in range(visible_offset, len(candles)) if macd_arr["macd"][i] is not None],
+            "signal": [{"time": candles[i]["time"], "value": macd_arr["signal"][i]} for i in range(visible_offset, len(candles)) if macd_arr["signal"][i] is not None],
+            "histogram": [
+                {
+                    "time": candles[i]["time"],
+                    "value": macd_arr["histogram"][i],
+                    "color": "rgba(16, 185, 129, 0.72)" if macd_arr["histogram"][i] >= 0 else "rgba(239, 68, 68, 0.72)",
+                }
+                for i in range(visible_offset, len(candles))
+                if macd_arr["histogram"][i] is not None
+            ],
+        },
+        "stoch_rsi": {
+            "k": [{"time": candles[i]["time"], "value": stoch_arr["k"][i]} for i in range(visible_offset, len(candles)) if stoch_arr["k"][i] is not None],
+            "d": [{"time": candles[i]["time"], "value": stoch_arr["d"][i]} for i in range(visible_offset, len(candles)) if stoch_arr["d"][i] is not None],
+        },
+        "volume_profile": vp,
     }
 
     reasons = []
@@ -946,6 +1169,11 @@ def analyze_market(
             "daily_ema200": _r(ema200_d, current_price),
             "rsi14": rsi_val,
             "daily_rsi14": rsi_d,
+            "stoch_rsi_k": stoch_k,
+            "stoch_rsi_d": stoch_d,
+            "vp_poc": vp.get("poc"),
+            "vp_vah": vp.get("vah"),
+            "vp_val": vp.get("val"),
             "macd": macd_val,
             "atr14": _r(atr_val, current_price),
             "daily_atr14": _r(daily_atr, current_price),
@@ -977,6 +1205,7 @@ def analyze_market(
         "reasons": reasons,
         "candles": candles[-180:],
         "chart_emas": chart_emas,
+        "chart_indicators": chart_indicators,
     }
 
 
@@ -1004,10 +1233,9 @@ def evaluate_custom_entry(
     ind = analysis["indicators"]
 
     if is_intraday:
-        atr_tf = ind.get("atr14") or (cur * 0.002)
-        atr_1h = ind.get("h1_atr14") or atr_tf
-        buf = max(atr_tf * 1.45, atr_1h * 0.75, cur * 0.0018)
-        min_risk = cur * 0.0012
+        atr_tf = ind.get("atr14") or (cur * 0.0014)
+        buf = max(atr_tf * 1.25, cur * 0.0011)
+        min_risk = max(atr_tf * 0.9, cur * 0.0009)
     else:
         atr_tf = ind.get("atr14") or (cur * 0.008)
         atr_d = ind.get("daily_atr14") or atr_tf

@@ -9,7 +9,7 @@ import datetime
 import os
 import time
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 from aiohttp import web
 import aiohttp
 
@@ -19,6 +19,7 @@ from backend.market_data import (
     fetch_exchange_tickers,
     fetch_live_spot_gold,
     fetch_macro_snapshot,
+    fetch_spot_xau_candles,
     fetch_yahoo_candles,
 )
 from backend.news_engine import fetch_asset_news
@@ -48,6 +49,8 @@ def cache_set(key: str, val: Any) -> None:
 def _resolve_symbol_for_exchange(asset: str, exchange: str) -> str:
     a = asset.upper().strip()
     if a in ("GOLD", "XAUUSD", "GC=F"):
+        if exchange == "spot_xau":
+            return "XAU/USD"
         if exchange == "gold_fiat":
             return "GC=F"
         if exchange == "bybit_xaut":
@@ -63,16 +66,18 @@ def _resolve_symbol_for_exchange(asset: str, exchange: str) -> str:
 async def build_dashboard_payload(
     session: aiohttp.ClientSession,
     asset: str = "GOLD",
-    exchange: str = "binance",
+    exchange: str = "spot_xau",
     market: str = "futures",
-    timeframe: str = "4h",
-    mode: str = "swing",
+    timeframe: str = "15m",
+    mode: str = "intraday",
     force: bool = False,
 ) -> Dict[str, Any]:
     asset = asset.upper().strip() or "GOLD"
-    exchange = exchange.lower().strip() or "binance"
+    exchange = exchange.lower().strip() or ("spot_xau" if asset == "GOLD" else "binance")
+    if asset != "GOLD" and exchange in ("spot_xau", "gold_fiat", "bybit_xaut"):
+        exchange = "binance"
     market = market.lower().strip() or "futures"
-    mode = "intraday" if str(mode).lower().strip() == "intraday" else "swing"
+    mode = "swing" if str(mode).lower().strip() == "swing" else "intraday"
     timeframe = timeframe.lower().strip() or ("15m" if mode == "intraday" else "4h")
 
     cache_key = f"dash:{asset}:{exchange}:{market}:{timeframe}:{mode}"
@@ -104,14 +109,18 @@ async def build_dashboard_payload(
         cache_set(news_key, n)
         return n
 
-    async def get_candles(tf: str):
-        if exchange == "gold_fiat":
+    async def get_candles(tf: str, spot_gold_ref: Optional[Dict[str, Any]] = None):
+        if exchange == "spot_xau":
+            return await fetch_spot_xau_candles(session, tf, spot_gold=spot_gold_ref)
+        elif exchange == "gold_fiat":
             res = await fetch_yahoo_candles(session, "GC=F", tf)
             return res.get("candles") or []
         elif exchange in ("bybit", "bybit_xaut"):
             c = await fetch_bybit_candles(session, ex_symbol, tf, market=market, limit=220)
             if not c and market == "spot":
                 c = await fetch_bybit_candles(session, ex_symbol, tf, market="futures", limit=220)
+            if not c:
+                c = await fetch_binance_candles(session, ex_symbol, tf, market="spot", limit=220)
             return c
         else:
             c = await fetch_binance_candles(session, ex_symbol, tf, market=market, limit=220)
@@ -119,14 +128,18 @@ async def build_dashboard_payload(
                 c = await fetch_binance_candles(session, ex_symbol, tf, market="spot", limit=220)
             return c
 
+    spot_gold_live = await fetch_live_spot_gold(session) if exchange == "spot_xau" else None
+
     candles, anchor_1h_candles, daily_candles, tickers, macro, news = await asyncio.gather(
-        get_candles(timeframe),
-        get_candles("1h") if timeframe != "1h" else asyncio.sleep(0, result=None),
-        get_candles("1d"),
+        get_candles(timeframe, spot_gold_live),
+        get_candles("1h", spot_gold_live) if timeframe != "1h" else asyncio.sleep(0, result=None),
+        get_candles("1d", spot_gold_live),
         fetch_exchange_tickers(session, asset),
         get_macro(),
         get_news(),
     )
+    if spot_gold_live and spot_gold_live.get("available"):
+        macro = dict(macro, spot_gold=spot_gold_live)
 
     if anchor_1h_candles is None:
         anchor_1h_candles = candles
@@ -177,10 +190,10 @@ async def handle_index(request: web.Request) -> web.StreamResponse:
 async def handle_dashboard(request: web.Request) -> web.Response:
     q = request.rel_url.query
     asset = q.get("asset", "GOLD")
-    exchange = q.get("exchange", "binance")
+    exchange = q.get("exchange", "spot_xau" if asset.upper() == "GOLD" else "binance")
     market = q.get("market", "futures")
-    mode = q.get("mode", "swing")
-    default_tf = "15m" if mode.lower() == "intraday" else "4h"
+    mode = q.get("mode", "intraday")
+    default_tf = "15m" if mode.lower() != "swing" else "4h"
     timeframe = q.get("timeframe", default_tf)
     force = q.get("force", "0") == "1"
 
@@ -204,10 +217,10 @@ async def handle_evaluate_entry(request: web.Request) -> web.Response:
         return web.json_response({"error": "Invalid JSON body."}, status=400)
 
     asset = str(body.get("asset", "GOLD"))
-    exchange = str(body.get("exchange", "binance"))
+    exchange = str(body.get("exchange", "spot_xau" if asset.upper() == "GOLD" else "binance"))
     market = str(body.get("market", "futures"))
-    mode = str(body.get("mode", "swing"))
-    timeframe = str(body.get("timeframe", "15m" if mode.lower() == "intraday" else "4h"))
+    mode = str(body.get("mode", "intraday"))
+    timeframe = str(body.get("timeframe", "15m" if mode.lower() != "swing" else "4h"))
     side = str(body.get("side", "SELL")).upper()
 
     try:
@@ -289,10 +302,10 @@ async def handle_watchlist_prices(request: web.Request) -> web.Response:
             paxg = (t.get("binance_futures") or t.get("binance_spot") or {}).get("last")
             spot_p = sg.get("price") if sg.get("available") else paxg
             return sym, {
-                "price": paxg or spot_p,
+                "price": spot_p or paxg,
                 "spot_gold": spot_p,
                 "paxg": paxg,
-                "source": "Binance PAXG / Spot XAU",
+                "source": "Spot XAU/USD (TradingView Sync)",
             }
         # Standard crypto pair on Binance Futures -> Spot fallback -> Bybit fallback
         norm = sym if (sym.endswith("USDT") or sym.endswith("USD")) else f"{sym}USDT"

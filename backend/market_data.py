@@ -14,9 +14,10 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 }
 
-BINANCE_TF_MAP = {"5m": "5m", "15m": "15m", "1h": "1h", "4h": "4h", "1d": "1d"}
-BYBIT_TF_MAP = {"5m": "5", "15m": "15", "1h": "60", "4h": "240", "1d": "D"}
+BINANCE_TF_MAP = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "1h", "4h": "4h", "1d": "1d"}
+BYBIT_TF_MAP = {"1m": "1", "5m": "5", "15m": "15", "1h": "60", "4h": "240", "1d": "D"}
 YAHOO_TF_MAP = {
+    "1m": ("1d", "1m"),
     "5m": ("5d", "5m"),
     "15m": ("5d", "15m"),
     "1h": ("1mo", "60m"),
@@ -165,6 +166,48 @@ async def fetch_yahoo_candles(
             "exchange": meta.get("exchangeName", "COMEX"),
         },
     }
+
+
+async def fetch_spot_xau_candles(
+    session: aiohttp.ClientSession,
+    timeframe: str = "15m",
+    spot_gold: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Build real-time Spot Gold (XAU/USD) candles aligned exactly to live Swissquote/TradingView
+    XAU/USD price. Uses live COMEX Gold (GC=F) OHLCV candles when market is fresh (Mon-Fri),
+    falling back to 24/7 Binance PAXG/USDT candles on weekends, then rebasing OHLC seamlessly
+    by the live spot basis so the chart's live candle matches Spot XAU/USD to the cent.
+    """
+    now_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+    gc_res, paxg_candles = await asyncio.gather(
+        fetch_yahoo_candles(session, "GC=F", timeframe),
+        fetch_binance_candles(session, "PAXGUSDT", timeframe, market="futures", limit=220),
+    )
+    gc_candles = gc_res.get("candles") or []
+    # Prefer real Gold GC=F candles if fresh within last 2 hours (active Forex/COMEX week)
+    use_gc = bool(gc_candles) and (timeframe == "1d" or (now_ts - gc_candles[-1]["time"]) <= 7200)
+    base_candles = gc_candles if use_gc else (paxg_candles or gc_candles)
+    if not base_candles:
+        return []
+
+    sg = spot_gold if (spot_gold and spot_gold.get("available")) else await fetch_live_spot_gold(session)
+    live_spot = sg.get("price") if (sg and sg.get("available")) else None
+    if live_spot is None:
+        return base_candles
+
+    offset = float(live_spot) - float(base_candles[-1]["close"])
+    rebased: List[Dict[str, Any]] = []
+    for c in base_candles:
+        rebased.append({
+            "time": c["time"],
+            "open": round(c["open"] + offset, 2),
+            "high": round(c["high"] + offset, 2),
+            "low": round(c["low"] + offset, 2),
+            "close": round(c["close"] + offset, 2),
+            "volume": c["volume"],
+        })
+    return rebased
 
 
 async def fetch_exchange_tickers(session: aiohttp.ClientSession, symbol: str = "GOLD") -> Dict[str, Any]:
