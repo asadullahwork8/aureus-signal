@@ -57,23 +57,14 @@ function applySavedOverlayCheckboxes() {
 
 function getSharedOfficialSignal(a) {
   if (!a) return null;
-  if (a.shared_signal && a.shared_signal.plan) return a.shared_signal;
-  if (a.plans?.primary) {
-    return {
-      signal_id: `${a.symbol || "ASSET"}-${(a.timeframe || "15M").toUpperCase()}`,
-      locked_at_utc: "LIVE",
-      locked_price: a.current_price,
-      plan: a.plans.primary,
-      progress: { tp1Hit: false, tp2Hit: false, tp3Hit: false, tp4Hit: false, slHit: false, status: "ACTIVE" },
-      daily_count: 1,
-      max_daily: 7,
-      shared_for_all_users: true,
-    };
-  }
+  if (a.shared_signal) return a.shared_signal;
   return null;
 }
 
-window.getActiveLockedPlan = () => getSharedOfficialSignal(state.data?.analysis)?.plan || null;
+window.getActiveLockedPlan = () => {
+  const sig = getSharedOfficialSignal(state.data?.analysis);
+  return (sig && sig.has_active_signal && sig.plan) ? sig.plan : null;
+};
 
 function updateLiveSharedProgress(livePrice) {
   const a = state.data?.analysis;
@@ -204,6 +195,11 @@ function updateLiveGauge(livePrice) {
       distEl.textContent = `${sign}$${fmtPrice(diff, dec)} (${sign}${diffPct.toFixed(2)}%) to ${plan.side} Zone`;
       distEl.style.color = "#f5b942";
     }
+  } else {
+    const sig = getSharedOfficialSignal(a);
+    const scPct = sig?.setup_score ?? a.sniper?.gate?.confluence_score ?? 0;
+    distEl.textContent = `STANDBY (${scPct}% < 94% Gate — No Forced Signal)`;
+    distEl.style.color = "#f5b942";
   }
 }
 
@@ -679,7 +675,8 @@ function renderChartOverlays() {
 
   // 1. Official Global Shared Signal TP1 / TP2 / TP3 / TP4 / SL / Entry & Live Price
   if (showTpSl) {
-    const src = state.customEval || getSharedOfficialSignal(a)?.plan;
+    const sig = getSharedOfficialSignal(a);
+    const src = state.customEval || ((sig && sig.has_active_signal) ? sig.plan : null);
     const liveP = lastCandle?.close || a.current_price;
     if (liveP) {
       livePriceLine = candleSeries.createPriceLine({
@@ -1043,10 +1040,10 @@ function renderSignalAndPlan(a) {
     }
   }
 
-  // SINGLE Global Shared Signal (identical for EVERY user worldwide — NO alternate plan!)
+  // SINGLE Global Shared Signal with STRICT >= 94% Quality Gate (NO sub-94% signals emitted!)
   const shared = getSharedOfficialSignal(a);
-  const plan = shared?.plan;
-  if (!plan) return;
+  const hasSig = !!(shared && shared.has_active_signal && shared.plan);
+  const plan = hasSig ? shared.plan : null;
   const prog = shared?.progress || {};
 
   // Update Global Shared Signal status bar
@@ -1055,38 +1052,83 @@ function renderSignalAndPlan(a) {
   const lockTime = document.getElementById("signalLockTime");
   if (lockBar && lockPill && lockTime) {
     lockBar.classList.remove("completed", "stopped");
-    const sigTag = `${shared.signal_id || "GLOBAL"} · ${shared.locked_at_utc || "SYNCED"}`;
-    if (prog.status === "COMPLETED" || prog.tp4Hit || prog.tp3Hit) {
-      lockBar.classList.add("completed");
-      lockPill.innerHTML = "&#127942; GLOBAL SIGNAL · TP3/TP4 HIT SUCCESSFULLY";
-      lockTime.textContent = sigTag;
-    } else if (prog.status === "STOPPED" || prog.slHit) {
-      lockBar.classList.add("stopped");
-      lockPill.innerHTML = "&#128721; GLOBAL SIGNAL · SL HIT (Awaiting Next Setup)";
-      lockTime.textContent = sigTag;
-    } else if (prog.status === "BE_CLOSED") {
-      lockBar.classList.add("completed");
-      lockPill.innerHTML = "&#128274; GLOBAL SIGNAL · TP1 BOOKED (BE CLOSED)";
-      lockTime.textContent = sigTag;
-    } else if (prog.tp2Hit) {
-      lockBar.classList.add("completed");
-      lockPill.innerHTML = "&#127760; GLOBAL LOCKED · TP2 HIT (Trail SL)";
-      lockTime.textContent = sigTag;
-    } else if (prog.tp1Hit) {
-      lockBar.classList.add("completed");
-      lockPill.innerHTML = "&#127760; GLOBAL LOCKED · TP1 HIT (Move SL to BE)";
-      lockTime.textContent = sigTag;
+    if (!hasSig) {
+      const curSc = shared?.setup_score ?? a.sniper?.gate?.confluence_score ?? 0;
+      lockPill.innerHTML = `&#9203; NO ACTIVE SIGNAL · STRICT &ge;94% GATE`;
+      lockTime.textContent = `Current Setup ${curSc}% (< 94% Required) · Waiting Patiently`;
     } else {
-      lockPill.innerHTML = "&#127760; GLOBAL SHARED SIGNAL (Same For All Users)";
-      lockTime.textContent = sigTag;
+      const sigTag = `${shared.signal_id || "GLOBAL"} · ${shared.locked_at_utc || "SYNCED"} (${shared.setup_score || 94}%)`;
+      if (prog.status === "COMPLETED" || prog.tp4Hit || prog.tp3Hit) {
+        lockBar.classList.add("completed");
+        lockPill.innerHTML = "&#127942; GLOBAL SIGNAL (&ge;94%) · TP3/TP4 HIT SUCCESSFULLY";
+        lockTime.textContent = sigTag;
+      } else if (prog.status === "STOPPED" || prog.slHit) {
+        lockBar.classList.add("stopped");
+        lockPill.innerHTML = "&#128721; GLOBAL SIGNAL · SL HIT (Awaiting Next >=94% Setup)";
+        lockTime.textContent = sigTag;
+      } else if (prog.status === "BE_CLOSED") {
+        lockBar.classList.add("completed");
+        lockPill.innerHTML = "&#128274; GLOBAL SIGNAL · TP1 BOOKED (BE CLOSED)";
+        lockTime.textContent = sigTag;
+      } else if (prog.tp2Hit) {
+        lockBar.classList.add("completed");
+        lockPill.innerHTML = "&#127760; GLOBAL LOCKED (&ge;94%) · TP2 HIT (Trail SL)";
+        lockTime.textContent = sigTag;
+      } else if (prog.tp1Hit) {
+        lockBar.classList.add("completed");
+        lockPill.innerHTML = "&#127760; GLOBAL LOCKED (&ge;94%) · TP1 HIT (Move SL to BE)";
+        lockTime.textContent = sigTag;
+      } else {
+        lockPill.innerHTML = "&#127760; GLOBAL SHARED SIGNAL (&ge;94% VERIFIED)";
+        lockTime.textContent = sigTag;
+      }
     }
   }
 
   const badge = document.getElementById("planSideBadge");
+  const rrBadge = document.getElementById("planRrBadge");
+  if (!hasSig || !plan) {
+    const curSc = shared?.setup_score ?? a.sniper?.gate?.confluence_score ?? 0;
+    const watchPat = shared?.watching_pattern || a.patterns?.pattern?.name || "Market Structure";
+    const watchNeck = shared?.watching_neckline;
+    const missing = (shared?.missing_checks && shared.missing_checks.length)
+      ? shared.missing_checks.join(", ")
+      : "full 6/6 confluence (>= 94%)";
+
+    badge.textContent = "WAIT";
+    badge.className = "plan-side-badge";
+    document.getElementById("planName").textContent = `Standby — No Setup >= 94% Yet (Now ${curSc}%)`;
+    if (rrBadge) rrBadge.textContent = "MIN 94%";
+    document.getElementById("planFit").textContent =
+      `Strict >= 94% Quality Filter Active (same for all users). Bot refuses to force weak setups — will wait hours if needed until all pillars align.`;
+
+    document.getElementById("planEntry").textContent = "-- (WAITING >=94%)";
+    document.getElementById("planSl").textContent = "--";
+    document.getElementById("planTp1").textContent = "--";
+    document.getElementById("planTp2").textContent = "--";
+    document.getElementById("planTp3").textContent = "--";
+    const tp4El = document.getElementById("planTp4");
+    if (tp4El) tp4El.textContent = "--";
+
+    document.getElementById("planRr1").textContent = "1.5:1";
+    document.getElementById("planRr2").textContent = "2.5:1";
+    document.getElementById("planRr3").textContent = "3.5:1";
+    const rr4El = document.getElementById("planRr4");
+    if (rr4El) rr4El.textContent = "4.6:1";
+
+    ["boxPlanTp1", "boxPlanTp2", "boxPlanTp3", "boxPlanTp4"].forEach((id) => document.getElementById(id)?.classList.remove("hit-done"));
+    document.getElementById("boxPlanSl")?.classList.remove("sl-hit-done");
+
+    document.getElementById("planTrigger").textContent =
+      `Monitoring ${watchPat}${watchNeck ? ` (Key Level: $${fmtPrice(watchNeck, dec)})` : ""}. Missing for >=94%: ${missing}.`;
+    document.getElementById("planInvalidation").textContent =
+      "No active trade signal right now — capital protected until >= 94% multi-pillar confirmation closes.";
+    return;
+  }
+
   badge.textContent = plan.side;
   badge.className = `plan-side-badge ${plan.side}`;
   document.getElementById("planName").textContent = plan.title;
-  const rrBadge = document.getElementById("planRrBadge");
   if (rrBadge) rrBadge.textContent = `R:R ${plan.rr_tp3}:1 ✓`;
   document.getElementById("planFit").textContent = plan.market_fit;
 
@@ -1183,7 +1225,7 @@ function renderSniperPanel(a) {
   const dec = a.price_decimals ?? 2;
   const gate = sn.gate || {};
   const shared = getSharedOfficialSignal(a);
-  const dailyCount = shared?.daily_count ?? 1;
+  const dailyCount = shared?.daily_count ?? 0;
   const maxDaily = shared?.max_daily ?? 7;
 
   const qBadge = document.getElementById("dailyQuotaBadge");

@@ -7,7 +7,11 @@ Projected Trajectory Arrow, Template-Style Market Outlook Report, and Post-TP Li
 import datetime
 import math
 from typing import Any, Dict, List, Optional, Tuple
-from backend.sniper_engine import detect_extended_chart_and_harmonic_patterns
+from backend.sniper_engine import (
+    collect_extended_chart_and_harmonic_candidates,
+    _best_outer_trendline,
+    _calc_local_atr,
+)
 
 
 def _dec(p: float) -> int:
@@ -35,12 +39,31 @@ def _extract_pivots(candles: List[Dict[str, Any]], window: int = 4) -> Tuple[Lis
         h_win = [candles[j]["high"] for j in range(i - window, i + window + 1)]
         l_win = [candles[j]["low"] for j in range(i - window, i + window + 1)]
         if candles[i]["high"] == max(h_win):
-            # Avoid consecutive identical pivots
             if not highs or (i - highs[-1]["idx"]) >= window:
                 highs.append({"idx": i, "time": candles[i]["time"], "price": candles[i]["high"]})
         if candles[i]["low"] == min(l_win):
             if not lows or (i - lows[-1]["idx"]) >= window:
                 lows.append({"idx": i, "time": candles[i]["time"], "price": candles[i]["low"]})
+
+    # Also capture a freshly confirmed swing extreme in the last `window` bars (excluding forming live bar)
+    if n >= window + 4:
+        atr_v = _calc_local_atr(candles, 14)
+        tail_start = max(window, n - window)
+        tail_end = n - 1  # closed bars only
+        if tail_start < tail_end:
+            sub = candles[tail_start - window:tail_end]
+            # Fresh Swing Low if it's the lowest of last window+2 bars and latest close already bounced >= 0.45 ATR
+            lo_idx_rel = min(range(len(sub)), key=lambda k: sub[k]["low"])
+            lo_abs = (tail_start - window) + lo_idx_rel
+            if lo_abs >= tail_start and (not lows or (lo_abs - lows[-1]["idx"]) >= window):
+                if (candles[-1]["close"] - candles[lo_abs]["low"]) >= atr_v * 0.45:
+                    lows.append({"idx": lo_abs, "time": candles[lo_abs]["time"], "price": candles[lo_abs]["low"]})
+            hi_idx_rel = max(range(len(sub)), key=lambda k: sub[k]["high"])
+            hi_abs = (tail_start - window) + hi_idx_rel
+            if hi_abs >= tail_start and (not highs or (hi_abs - highs[-1]["idx"]) >= window):
+                if (candles[hi_abs]["high"] - candles[-1]["close"]) >= atr_v * 0.45:
+                    highs.append({"idx": hi_abs, "time": candles[hi_abs]["time"], "price": candles[hi_abs]["high"]})
+
     return highs, lows
 
 
@@ -171,270 +194,338 @@ def detect_chart_patterns_and_structure(
                 })
                 break
 
-    # 4. Geometric Chart Pattern Recognition + Drawable Shapes
-    shapes: List[Dict[str, Any]] = []
-    pattern_info: Optional[Dict[str, Any]] = None
+    # 4. Accurate Scored Chart Pattern Recognition + Outer-Envelope Trendlines
+    #    Evaluates ALL valid reversal, continuation, flag, pennant, triangle & harmonic
+    #    candidates with strict PRIOR-TREND validation + RECENCY scoring so an old stale
+    #    structure NEVER overrides the real active pattern (e.g., Double Bottom vs Double Top)!
+    atr_val = _calc_local_atr(recent, 14)
+    n_rec = len(recent)
+    candidates: List[Dict[str, Any]] = []
 
-    # 4A. Head & Shoulders (Bearish)
+    def add_candidate(name: str, direction: str, confidence: int, neckline: Optional[float], summary: str, pat_shapes: List[Dict[str, Any]], end_idx: int, priority_bonus: float = 0.0):
+        recency = max(0.0, 20.0 - ((n_rec - 1) - end_idx) * 0.85)
+        candidates.append({
+            "score": confidence + recency + priority_bonus,
+            "end_idx": end_idx,
+            "pattern": {
+                "name": name,
+                "direction": direction,
+                "confidence": confidence,
+                "neckline": _r(neckline, current_price) if neckline is not None else None,
+                "summary": summary,
+            },
+            "shapes": pat_shapes,
+        })
+
+    # 4A. Head & Shoulders (Bearish Reversal — MUST follow a genuine UPTREND)
     if len(highs) >= 3 and len(lows) >= 2:
         ls, hd, rs = highs[-3], highs[-2], highs[-1]
-        # Find troughs between ls-hd and hd-rs
         t1_list = [l for l in lows if ls["idx"] < l["idx"] < hd["idx"]]
         t2_list = [l for l in lows if hd["idx"] < l["idx"] < rs["idx"]]
         if t1_list and t2_list:
             t1 = min(t1_list, key=lambda x: x["price"])
             t2 = min(t2_list, key=lambda x: x["price"])
-            shoulder_diff = abs(ls["price"] - rs["price"]) / hd["price"]
-            if hd["price"] > ls["price"] * 1.002 and hd["price"] > rs["price"] * 1.002 and shoulder_diff <= 0.025:
-                pattern_info = {
-                    "name": "Head & Shoulders (Bearish Reversal)",
-                    "direction": "BEARISH",
-                    "confidence": 82,
-                    "neckline": _r((t1["price"] + t2["price"]) / 2.0, current_price),
-                    "summary": (
-                        f"Left Shoulder ({_fmt(ls['price'], current_price)}), higher Head ({_fmt(hd['price'], current_price)}), "
-                        f"and lower Right Shoulder ({_fmt(rs['price'], current_price)}) with Neckline near {_fmt((t1['price']+t2['price'])/2, current_price)} — classic bearish reversal structure."
+            neck_mid = (t1["price"] + t2["price"]) / 2.0
+            pat_h = hd["price"] - neck_mid
+            prior_lo = min(c["low"] for c in recent[max(0, ls["idx"] - 25):ls["idx"] + 1])
+            prior_up = (ls["price"] - prior_lo) >= max(atr_val * 1.2, hd["price"] * 0.0025)
+            shoulder_diff = abs(ls["price"] - rs["price"])
+            not_broken_up = max(c["close"] for c in recent[rs["idx"]:]) <= hd["price"] + atr_val * 0.35
+            if (
+                prior_up
+                and pat_h >= max(atr_val * 1.4, hd["price"] * 0.0028)
+                and hd["price"] > max(ls["price"], rs["price"]) + atr_val * 0.45
+                and shoulder_diff <= max(atr_val * 1.1, pat_h * 0.35)
+                and not_broken_up
+                and (n_rec - 1 - rs["idx"]) <= 20
+            ):
+                add_candidate(
+                    "Head & Shoulders (Bearish Reversal)", "BEARISH", 84, neck_mid,
+                    (
+                        f"After trending up from {_fmt(prior_lo, current_price)}, Left Shoulder ({_fmt(ls['price'], current_price)}), "
+                        f"higher Head ({_fmt(hd['price'], current_price)}), and Right Shoulder ({_fmt(rs['price'], current_price)}) "
+                        f"form a classic bearish reversal with Neckline near {_fmt(neck_mid, current_price)}."
                     ),
-                }
-                shapes.append({
-                    "name": "H&S Contour",
-                    "color": "#f59e0b",
-                    "style": "solid",
-                    "width": 2,
-                    "points": [
-                        {"time": ls["time"], "value": _r(ls["price"], current_price)},
-                        {"time": t1["time"], "value": _r(t1["price"], current_price)},
-                        {"time": hd["time"], "value": _r(hd["price"], current_price)},
-                        {"time": t2["time"], "value": _r(t2["price"], current_price)},
-                        {"time": rs["time"], "value": _r(rs["price"], current_price)},
+                    [
+                        {
+                            "name": "H&S Contour", "color": "#f59e0b", "style": "solid", "width": 2,
+                            "points": [
+                                {"time": ls["time"], "value": _r(ls["price"], current_price)},
+                                {"time": t1["time"], "value": _r(t1["price"], current_price)},
+                                {"time": hd["time"], "value": _r(hd["price"], current_price)},
+                                {"time": t2["time"], "value": _r(t2["price"], current_price)},
+                                {"time": rs["time"], "value": _r(rs["price"], current_price)},
+                            ],
+                        },
+                        {
+                            "name": "Neckline", "color": "#ef4444", "style": "dashed", "width": 2,
+                            "points": [
+                                {"time": t1["time"], "value": _r(t1["price"], current_price)},
+                                {"time": recent[-1]["time"], "value": _r(t2["price"], current_price)},
+                            ],
+                        },
                     ],
-                })
-                shapes.append({
-                    "name": "Neckline",
-                    "color": "#ef4444",
-                    "style": "dashed",
-                    "width": 2,
-                    "points": [
-                        {"time": t1["time"], "value": _r(t1["price"], current_price)},
-                        {"time": recent[-1]["time"], "value": _r(t2["price"], current_price)},
-                    ],
-                })
+                    rs["idx"], priority_bonus=3.0,
+                )
 
-    # 4B. Inverse Head & Shoulders (Bullish)
-    if pattern_info is None and len(lows) >= 3 and len(highs) >= 2:
+    # 4B. Inverse Head & Shoulders (Bullish Reversal — MUST follow a genuine DOWNTREND)
+    if len(lows) >= 3 and len(highs) >= 2:
         ls, hd, rs = lows[-3], lows[-2], lows[-1]
         p1_list = [h for h in highs if ls["idx"] < h["idx"] < hd["idx"]]
         p2_list = [h for h in highs if hd["idx"] < h["idx"] < rs["idx"]]
         if p1_list and p2_list:
             p1 = max(p1_list, key=lambda x: x["price"])
             p2 = max(p2_list, key=lambda x: x["price"])
-            shoulder_diff = abs(ls["price"] - rs["price"]) / max(hd["price"], 1e-6)
-            if hd["price"] < ls["price"] * 0.998 and hd["price"] < rs["price"] * 0.998 and shoulder_diff <= 0.025:
-                pattern_info = {
-                    "name": "Inverse Head & Shoulders (Bullish Reversal)",
-                    "direction": "BULLISH",
-                    "confidence": 82,
-                    "neckline": _r((p1["price"] + p2["price"]) / 2.0, current_price),
-                    "summary": (
-                        f"Inverse H&S bottom with Head at {_fmt(hd['price'], current_price)} and higher Right Shoulder ({_fmt(rs['price'], current_price)}). "
-                        f"Break above Neckline ({_fmt((p1['price']+p2['price'])/2, current_price)}) confirms bullish expansion."
+            neck_mid = (p1["price"] + p2["price"]) / 2.0
+            pat_h = neck_mid - hd["price"]
+            prior_hi = max(c["high"] for c in recent[max(0, ls["idx"] - 25):ls["idx"] + 1])
+            prior_dn = (prior_hi - ls["price"]) >= max(atr_val * 1.2, max(hd["price"], 1e-6) * 0.0025)
+            shoulder_diff = abs(ls["price"] - rs["price"])
+            not_broken_dn = min(c["close"] for c in recent[rs["idx"]:]) >= hd["price"] - atr_val * 0.35
+            if (
+                prior_dn
+                and pat_h >= max(atr_val * 1.4, max(hd["price"], 1e-6) * 0.0028)
+                and hd["price"] < min(ls["price"], rs["price"]) - atr_val * 0.45
+                and shoulder_diff <= max(atr_val * 1.1, pat_h * 0.35)
+                and not_broken_dn
+                and (n_rec - 1 - rs["idx"]) <= 20
+            ):
+                add_candidate(
+                    "Inverse Head & Shoulders (Bullish Reversal)", "BULLISH", 84, neck_mid,
+                    (
+                        f"After trending down from {_fmt(prior_hi, current_price)}, Inverse H&S bottom with Head at {_fmt(hd['price'], current_price)} "
+                        f"and Right Shoulder ({_fmt(rs['price'], current_price)}) — break above Neckline ({_fmt(neck_mid, current_price)}) confirms reversal."
                     ),
-                }
-                shapes.append({
-                    "name": "Inv H&S Contour",
-                    "color": "#10b981",
-                    "style": "solid",
-                    "width": 2,
-                    "points": [
-                        {"time": ls["time"], "value": _r(ls["price"], current_price)},
-                        {"time": p1["time"], "value": _r(p1["price"], current_price)},
-                        {"time": hd["time"], "value": _r(hd["price"], current_price)},
-                        {"time": p2["time"], "value": _r(p2["price"], current_price)},
-                        {"time": rs["time"], "value": _r(rs["price"], current_price)},
+                    [
+                        {
+                            "name": "Inv H&S Contour", "color": "#10b981", "style": "solid", "width": 2,
+                            "points": [
+                                {"time": ls["time"], "value": _r(ls["price"], current_price)},
+                                {"time": p1["time"], "value": _r(p1["price"], current_price)},
+                                {"time": hd["time"], "value": _r(hd["price"], current_price)},
+                                {"time": p2["time"], "value": _r(p2["price"], current_price)},
+                                {"time": rs["time"], "value": _r(rs["price"], current_price)},
+                            ],
+                        },
+                        {
+                            "name": "Neckline", "color": "#22d3ee", "style": "dashed", "width": 2,
+                            "points": [
+                                {"time": p1["time"], "value": _r(p1["price"], current_price)},
+                                {"time": recent[-1]["time"], "value": _r(p2["price"], current_price)},
+                            ],
+                        },
                     ],
-                })
-                shapes.append({
-                    "name": "Neckline",
-                    "color": "#22d3ee",
-                    "style": "dashed",
-                    "width": 2,
-                    "points": [
-                        {"time": p1["time"], "value": _r(p1["price"], current_price)},
-                        {"time": recent[-1]["time"], "value": _r(p2["price"], current_price)},
-                    ],
-                })
+                    rs["idx"], priority_bonus=3.0,
+                )
 
-    # 4C. Double Top / Double Bottom
-    if pattern_info is None and len(highs) >= 2 and len(lows) >= 1:
+    # 4C. Double Top — M-Pattern (Bearish Reversal: MUST follow an UPTREND into h1, drop to neckline, retest h2!)
+    if len(highs) >= 2 and len(lows) >= 1:
         h1, h2 = highs[-2], highs[-1]
-        mid_lows = [l for l in lows if h1["idx"] < l["idx"] < h2["idx"]]
-        if mid_lows and abs(h1["price"] - h2["price"]) / h1["price"] <= 0.0085:
-            neck = min(mid_lows, key=lambda x: x["price"])
+        if (h2["idx"] - h1["idx"]) >= 5 and (n_rec - 1 - h2["idx"]) <= 20:
+            mid_lows = [l for l in lows if h1["idx"] < l["idx"] < h2["idx"]]
+            if mid_lows:
+                neck = min(mid_lows, key=lambda x: x["price"])
+                top_hi = max(h1["price"], h2["price"])
+                pat_h = top_hi - neck["price"]
+                prior_slice = recent[max(0, h1["idx"] - 30):h1["idx"] + 1]
+                prior_lo_bar = min(prior_slice, key=lambda c: c["low"])
+                prior_hi_before = max(c["high"] for c in prior_slice)
+                # Prior trend MUST be UP into h1 (NOT a bounce inside a bigger drop from higher highs!)
+                prior_was_uptrend = (
+                    (h1["price"] - prior_lo_bar["low"]) >= max(atr_val * 1.4, top_hi * 0.0028)
+                    and prior_lo_bar["low"] < neck["price"]
+                    and prior_hi_before <= h1["price"] + atr_val * 0.65
+                )
+                tops_equal = abs(h1["price"] - h2["price"]) <= min(top_hi * 0.0032, max(atr_val * 0.75, pat_h * 0.26))
+                not_invalidated = max(c["close"] for c in recent[h2["idx"]:]) <= top_hi + atr_val * 0.5
+                if prior_was_uptrend and pat_h >= max(atr_val * 1.25, top_hi * 0.0024) and tops_equal and not_invalidated:
+                    add_candidate(
+                        "Double Top — M-Pattern (Bearish Reversal)", "BEARISH", 86, neck["price"],
+                        (
+                            f"Price rallied up from {_fmt(prior_lo_bar['low'], current_price)}, printed Top 1 at {_fmt(h1['price'], current_price)}, "
+                            f"pulled back to Neckline {_fmt(neck['price'], current_price)}, and rejected Top 2 at {_fmt(h2['price'], current_price)}."
+                        ),
+                        [
+                            {
+                                "name": "Double Top M-Contour", "color": "#ef4444", "style": "solid", "width": 2,
+                                "points": [
+                                    {"time": prior_lo_bar["time"], "value": _r(prior_lo_bar["low"], current_price)},
+                                    {"time": h1["time"], "value": _r(h1["price"], current_price)},
+                                    {"time": neck["time"], "value": _r(neck["price"], current_price)},
+                                    {"time": h2["time"], "value": _r(h2["price"], current_price)},
+                                ],
+                            },
+                            {
+                                "name": "Double Top Resistance", "color": "#f87171", "style": "dashed", "width": 1,
+                                "points": [
+                                    {"time": h1["time"], "value": _r(h1["price"], current_price)},
+                                    {"time": h2["time"], "value": _r(h2["price"], current_price)},
+                                ],
+                            },
+                            {
+                                "name": "Neckline", "color": "#f59e0b", "style": "dashed", "width": 2,
+                                "points": [
+                                    {"time": neck["time"], "value": _r(neck["price"], current_price)},
+                                    {"time": recent[-1]["time"], "value": _r(neck["price"], current_price)},
+                                ],
+                            },
+                        ],
+                        h2["idx"], priority_bonus=5.0,
+                    )
+
+    # 4D. Double Bottom — W-Pattern (Bullish Reversal: MUST follow a DOWNTREND into l1, bounce to neckline, retest l2!)
+    if len(lows) >= 2 and len(highs) >= 1:
+        l1, l2 = lows[-2], lows[-1]
+        if (l2["idx"] - l1["idx"]) >= 5 and (n_rec - 1 - l2["idx"]) <= 20:
+            mid_highs = [h for h in highs if l1["idx"] < h["idx"] < l2["idx"]]
+            if mid_highs:
+                neck = max(mid_highs, key=lambda x: x["price"])
+                bot_lo = min(l1["price"], l2["price"])
+                pat_h = neck["price"] - bot_lo
+                prior_slice = recent[max(0, l1["idx"] - 30):l1["idx"] + 1]
+                prior_hi_bar = max(prior_slice, key=lambda c: c["high"])
+                prior_lo_before = min(c["low"] for c in prior_slice)
+                # Prior trend MUST be DOWN into l1 (e.g. 3643 -> 3606/3613 -> 3630 -> 3607/3614!)
+                prior_was_downtrend = (
+                    (prior_hi_bar["high"] - l1["price"]) >= max(atr_val * 1.4, bot_lo * 0.0028)
+                    and prior_hi_bar["high"] > neck["price"]
+                    and prior_lo_before >= l1["price"] - atr_val * 0.65
+                )
+                bots_equal = abs(l1["price"] - l2["price"]) <= min(bot_lo * 0.0032, max(atr_val * 0.75, pat_h * 0.26))
+                not_invalidated = min(c["close"] for c in recent[l2["idx"]:]) >= bot_lo - atr_val * 0.5
+                if prior_was_downtrend and pat_h >= max(atr_val * 1.25, bot_lo * 0.0024) and bots_equal and not_invalidated:
+                    w_pts = [
+                        {"time": prior_hi_bar["time"], "value": _r(prior_hi_bar["high"], current_price)},
+                        {"time": l1["time"], "value": _r(l1["price"], current_price)},
+                        {"time": neck["time"], "value": _r(neck["price"], current_price)},
+                        {"time": l2["time"], "value": _r(l2["price"], current_price)},
+                    ]
+                    if recent[-1]["time"] > l2["time"] and recent[-1]["close"] > l2["price"]:
+                        w_pts.append({"time": recent[-1]["time"], "value": _r(recent[-1]["close"], current_price)})
+                    add_candidate(
+                        "Double Bottom — W-Pattern (Bullish Reversal)", "BULLISH", 86, neck["price"],
+                        (
+                            f"Price trended down from {_fmt(prior_hi_bar['high'], current_price)}, formed Bottom 1 at {_fmt(l1['price'], current_price)}, "
+                            f"bounced to Neckline {_fmt(neck['price'], current_price)}, and retested Bottom 2 at {_fmt(l2['price'], current_price)} — "
+                            f"breakout & retest above {_fmt(neck['price'], current_price)} confirms bullish reversal."
+                        ),
+                        [
+                            {"name": "Double Bottom W-Contour", "color": "#10b981", "style": "solid", "width": 2, "points": w_pts},
+                            {
+                                "name": "Double Bottom Support", "color": "#34d399", "style": "dashed", "width": 1,
+                                "points": [
+                                    {"time": l1["time"], "value": _r(l1["price"], current_price)},
+                                    {"time": l2["time"], "value": _r(l2["price"], current_price)},
+                                ],
+                            },
+                            {
+                                "name": "Neckline", "color": "#22d3ee", "style": "dashed", "width": 2,
+                                "points": [
+                                    {"time": neck["time"], "value": _r(neck["price"], current_price)},
+                                    {"time": recent[-1]["time"], "value": _r(neck["price"], current_price)},
+                                ],
+                            },
+                        ],
+                        l2["idx"], priority_bonus=5.0,
+                    )
+
+    # 4E. Extended 22+ Chart & Harmonic Candidates (Triple Top/Bottom, Bull/Bear Flags & Pennants,
+    #     Ascending/Descending Triangles, Rectangles, Cup & Handle, Harmonics Bat/Gartley/Butterfly/Crab)
+    candidates.extend(collect_extended_chart_and_harmonic_candidates(recent, highs, lows, current_price, bias))
+
+    shapes: List[Dict[str, Any]] = []
+    pattern_info: Optional[Dict[str, Any]] = None
+
+    if candidates:
+        best_cand = max(candidates, key=lambda x: x["score"])
+        pattern_info = best_cand["pattern"]
+        shapes.extend(best_cand["shapes"])
+
+    # 4F. Fallback: True Outer-Envelope Trendline Channel / Wedge / Squeeze Triangle
+    if pattern_info is None:
+        upper_tl = _best_outer_trendline(recent, highs, is_upper=True, atr_val=atr_val)
+        lower_tl = _best_outer_trendline(recent, lows, is_upper=False, atr_val=atr_val)
+        if upper_tl and lower_tl:
+            h1, h2, h_slope = upper_tl["p1"], upper_tl["p2"], upper_tl["slope"]
+            l1, l2, l_slope = lower_tl["p1"], lower_tl["p2"], lower_tl["slope"]
+            last_idx = n_rec - 1
+            last_t = recent[-1]["time"]
+            h_end = h2["price"] + h_slope * (last_idx - h2["idx"])
+            l_end = l2["price"] + l_slope * (last_idx - l2["idx"])
+            max_p = max(c["high"] for c in recent) * 1.02
+            min_p = min(c["low"] for c in recent) * 0.98
+            h_end = max(min_p, min(max_p, h_end))
+            l_end = max(min_p, min(max_p, l_end))
+
+            if h_slope < 0 and l_slope < 0:
+                if abs(h_slope) > abs(l_slope) * 1.35:
+                    p_name = "Falling Wedge (Bullish Reversal Watch on Upper Break)"
+                    p_dir = "BULLISH"
+                else:
+                    p_name = "Descending Bearish Channel (Lower Highs & Lower Lows)"
+                    p_dir = "BEARISH"
+                p_sum = (
+                    f"Clean resistance trendline slopes down from {_fmt(h1['price'], current_price)} to {_fmt(h2['price'], current_price)} "
+                    f"while support descends ({_fmt(l1['price'], current_price)} → {_fmt(l2['price'], current_price)})."
+                )
+            elif h_slope > 0 and l_slope > 0:
+                if l_slope > h_slope * 1.35:
+                    p_name = "Rising Wedge (Bearish Reversal Watch on Lower Break)"
+                    p_dir = "BEARISH"
+                else:
+                    p_name = "Ascending Bullish Channel (Higher Highs & Higher Lows)"
+                    p_dir = "BULLISH"
+                p_sum = (
+                    f"Clean rising support trendline from {_fmt(l1['price'], current_price)} to {_fmt(l2['price'], current_price)} "
+                    f"with ascending resistance ({_fmt(h1['price'], current_price)} → {_fmt(h2['price'], current_price)})."
+                )
+            elif h_slope < 0 and l_slope >= 0:
+                p_name = "Symmetrical Squeeze Triangle (Breakout Watch)"
+                p_dir = bias
+                p_sum = (
+                    f"Price is coiling between descending resistance ({_fmt(h1['price'], current_price)} → {_fmt(h2['price'], current_price)}) "
+                    f"and rising support ({_fmt(l1['price'], current_price)} → {_fmt(l2['price'], current_price)}) — await breakout & retest."
+                )
+            else:
+                p_name = "Broadening Consolidation Range"
+                p_dir = bias
+                p_sum = f"Price oscillating between swing ceiling {_fmt(h2['price'], current_price)} and swing floor {_fmt(l2['price'], current_price)}."
+
             pattern_info = {
-                "name": "Double Top — M-Pattern (Bearish)",
-                "direction": "BEARISH",
-                "confidence": 78,
-                "neckline": _r(neck["price"], current_price),
-                "summary": (
-                    f"Double rejection near {_fmt(h1['price'], current_price)} and {_fmt(h2['price'], current_price)} "
-                    f"with support neckline at {_fmt(neck['price'], current_price)}."
-                ),
+                "name": p_name,
+                "direction": p_dir,
+                "confidence": 75,
+                "neckline": None,
+                "summary": p_sum,
             }
             shapes.append({
-                "name": "Double Top",
+                "name": "Resistance Trendline",
                 "color": "#ef4444",
                 "style": "solid",
                 "width": 2,
                 "points": [
                     {"time": h1["time"], "value": _r(h1["price"], current_price)},
-                    {"time": neck["time"], "value": _r(neck["price"], current_price)},
+                    {"time": h2["time"], "value": _r(h2["price"], current_price)},
+                    {"time": last_t, "value": _r(h_end, current_price)},
+                ] if h2["time"] < last_t else [
+                    {"time": h1["time"], "value": _r(h1["price"], current_price)},
                     {"time": h2["time"], "value": _r(h2["price"], current_price)},
                 ],
             })
             shapes.append({
-                "name": "Neckline",
-                "color": "#f59e0b",
-                "style": "dashed",
-                "width": 2,
-                "points": [
-                    {"time": neck["time"], "value": _r(neck["price"], current_price)},
-                    {"time": recent[-1]["time"], "value": _r(neck["price"], current_price)},
-                ],
-            })
-
-    if pattern_info is None and len(lows) >= 2 and len(highs) >= 1:
-        l1, l2 = lows[-2], lows[-1]
-        mid_highs = [h for h in highs if l1["idx"] < h["idx"] < l2["idx"]]
-        if mid_highs and abs(l1["price"] - l2["price"]) / max(l1["price"], 1e-6) <= 0.0085:
-            neck = max(mid_highs, key=lambda x: x["price"])
-            pattern_info = {
-                "name": "Double Bottom — W-Pattern (Bullish)",
-                "direction": "BULLISH",
-                "confidence": 78,
-                "neckline": _r(neck["price"], current_price),
-                "summary": (
-                    f"Strong buyer defense twice near {_fmt(l1['price'], current_price)} and {_fmt(l2['price'], current_price)} "
-                    f"targeting neckline break above {_fmt(neck['price'], current_price)}."
-                ),
-            }
-            shapes.append({
-                "name": "Double Bottom",
+                "name": "Support Trendline",
                 "color": "#10b981",
                 "style": "solid",
                 "width": 2,
                 "points": [
                     {"time": l1["time"], "value": _r(l1["price"], current_price)},
-                    {"time": neck["time"], "value": _r(neck["price"], current_price)},
+                    {"time": l2["time"], "value": _r(l2["price"], current_price)},
+                    {"time": last_t, "value": _r(l_end, current_price)},
+                ] if l2["time"] < last_t else [
+                    {"time": l1["time"], "value": _r(l1["price"], current_price)},
                     {"time": l2["time"], "value": _r(l2["price"], current_price)},
                 ],
             })
-            shapes.append({
-                "name": "Neckline",
-                "color": "#22d3ee",
-                "style": "dashed",
-                "width": 2,
-                "points": [
-                    {"time": neck["time"], "value": _r(neck["price"], current_price)},
-                    {"time": recent[-1]["time"], "value": _r(neck["price"], current_price)},
-                ],
-            })
-
-    # 4C-ext. Extended 22+ Chart & Harmonic Patterns (Triple Top/Bottom, Harmonics Bat/Gartley/Butterfly/Crab,
-    #         Bullish/Bearish Flags & Pennants, Ascending/Descending Triangles, Rectangles, Cup & Handle)
-    if pattern_info is None:
-        ext = detect_extended_chart_and_harmonic_patterns(recent, highs, lows, current_price, bias)
-        if ext:
-            pattern_info = ext["pattern"]
-            shapes.extend(ext["shapes"])
-
-    # 4D. Trendline Channel / Triangle / Wedge (always draws clean structural trendlines!)
-    if pattern_info is None and len(highs) >= 2 and len(lows) >= 2:
-        h1, h2 = highs[-2], highs[-1]
-        l1, l2 = lows[-2], lows[-1]
-        h_slope = (h2["price"] - h1["price"]) / max(1, (h2["idx"] - h1["idx"]))
-        l_slope = (l2["price"] - l1["price"]) / max(1, (l2["idx"] - l1["idx"]))
-
-        # Extrapolate both trendlines cleanly to the last visible candle
-        last_idx = len(recent) - 1
-        last_t = recent[-1]["time"]
-        h_end = h2["price"] + h_slope * (last_idx - h2["idx"])
-        l_end = l2["price"] + l_slope * (last_idx - l2["idx"])
-
-        # Clamp extrapolated endpoints so chart scale stays crisp
-        max_p = max(c["high"] for c in recent) * 1.03
-        min_p = min(c["low"] for c in recent) * 0.97
-        h_end = max(min_p, min(max_p, h_end))
-        l_end = max(min_p, min(max_p, l_end))
-
-        if h_slope < 0 and l_slope < 0:
-            if abs(h_slope) > abs(l_slope) * 1.25:
-                p_name = "Falling Wedge (Watch for Bullish Break / Sell Resistance Until Break)"
-                p_dir = "BEARISH" if bias == "BEARISH" else "BULLISH"
-            else:
-                p_name = "Descending Bearish Channel (Lower Highs & Lower Lows)"
-                p_dir = "BEARISH"
-            p_sum = (
-                f"Resistance trendline slopes down from {_fmt(h1['price'], current_price)} to {_fmt(h2['price'], current_price)} "
-                f"while lows descend ({_fmt(l1['price'], current_price)} → {_fmt(l2['price'], current_price)}), confirming seller dominance."
-            )
-        elif h_slope > 0 and l_slope > 0:
-            if l_slope > h_slope * 1.25:
-                p_name = "Rising Wedge (Watch for Bearish Breakdown)"
-                p_dir = "BEARISH" if bias == "BEARISH" else "BULLISH"
-            else:
-                p_name = "Ascending Bullish Channel (Higher Highs & Higher Lows)"
-                p_dir = "BULLISH"
-            p_sum = (
-                f"Rising support trendline from {_fmt(l1['price'], current_price)} to {_fmt(l2['price'], current_price)} "
-                f"with ascending highs ({_fmt(h1['price'], current_price)} → {_fmt(h2['price'], current_price)}), confirming buyer control."
-            )
-        elif h_slope < 0 and l_slope >= 0:
-            p_name = "Symmetrical / Descending Squeeze Triangle"
-            p_dir = bias
-            p_sum = (
-                f"Price is coiling between descending resistance ({_fmt(h1['price'], current_price)} → {_fmt(h2['price'], current_price)}) "
-                f"and rising support ({_fmt(l1['price'], current_price)} → {_fmt(l2['price'], current_price)}) — breakout expansion ahead."
-            )
-        else:
-            p_name = "Broadening Consolidation Range"
-            p_dir = bias
-            p_sum = f"Price oscillating between swing ceiling {_fmt(h2['price'], current_price)} and swing floor {_fmt(l2['price'], current_price)}."
-
-        pattern_info = {
-            "name": p_name,
-            "direction": p_dir,
-            "confidence": 74,
-            "neckline": None,
-            "summary": p_sum,
-        }
-        shapes.append({
-            "name": "Resistance Trendline",
-            "color": "#ef4444",
-            "style": "solid",
-            "width": 2,
-            "points": [
-                {"time": h1["time"], "value": _r(h1["price"], current_price)},
-                {"time": h2["time"], "value": _r(h2["price"], current_price)},
-                {"time": last_t, "value": _r(h_end, current_price)},
-            ] if h2["time"] < last_t else [
-                {"time": h1["time"], "value": _r(h1["price"], current_price)},
-                {"time": h2["time"], "value": _r(h2["price"], current_price)},
-            ],
-        })
-        shapes.append({
-            "name": "Support Trendline",
-            "color": "#10b981",
-            "style": "solid",
-            "width": 2,
-            "points": [
-                {"time": l1["time"], "value": _r(l1["price"], current_price)},
-                {"time": l2["time"], "value": _r(l2["price"], current_price)},
-                {"time": last_t, "value": _r(l_end, current_price)},
-            ] if l2["time"] < last_t else [
-                {"time": l1["time"], "value": _r(l1["price"], current_price)},
-                {"time": l2["time"], "value": _r(l2["price"], current_price)},
-            ],
-        })
 
     if pattern_info is None:
         pattern_info = {

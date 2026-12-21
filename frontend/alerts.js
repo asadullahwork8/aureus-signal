@@ -536,11 +536,20 @@ function initAlertCenter() {
     }
   });
 
-  // One-click "Track Suggested Plan TPs" button (always uses LOCKED signal!)
+  // One-click "Track Suggested Plan TPs" button (always uses active >=94% global signal!)
   document.getElementById("trackPlanAlertsBtn")?.addEventListener("click", () => {
     const a = window.state?.data?.analysis;
-    const plan = (window.getActiveLockedPlan && window.getActiveLockedPlan()) || a?.plans?.[window.state?.selectedPlanKey || "primary"];
-    if (!a || !plan) return;
+    const plan = window.getActiveLockedPlan ? window.getActiveLockedPlan() : null;
+    if (!a || !plan) {
+      showToastNotification({
+        kind: "ALMOST_HIT",
+        badge: "STRICT 94%+ GATE",
+        symbol: window.state?.asset || "GOLD",
+        title: "No Active Signal Yet (Standby)",
+        body: "Current setup is below 94% confluence. Wait for an A++ (>=94%) signal or enter your own levels in Custom Entry Calculator.",
+      });
+      return;
+    }
     addTpAlert({
       symbol: window.state.asset,
       side: plan.side,

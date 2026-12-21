@@ -336,76 +336,149 @@ def detect_supply_demand_and_fvg(candles: List[Dict[str, Any]], tf_label: str) -
 # 3. EXTENDED CHART + HARMONIC PATTERN DETECTOR (ALL 22+ PATTERNS)
 # ============================================================================
 
-def detect_extended_chart_and_harmonic_patterns(
+def _calc_local_atr(candles: List[Dict[str, Any]], period: int = 14) -> float:
+    if len(candles) < 3:
+        return max(candles[-1]["high"] - candles[-1]["low"], 1e-6) if candles else 1.0
+    trs = []
+    for i in range(1, len(candles)):
+        h, l, pc = candles[i]["high"], candles[i]["low"], candles[i - 1]["close"]
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    sub = trs[-period:] if len(trs) >= period else trs
+    return max(sum(sub) / max(len(sub), 1), 1e-6)
+
+
+def _best_outer_trendline(
+    recent: List[Dict[str, Any]],
+    pivots: List[Dict[str, Any]],
+    is_upper: bool,
+    atr_val: float,
+) -> Optional[Dict[str, Any]]:
+    """
+    Finds the cleanest outer trendline among the most recent swing pivots that does NOT
+    get sliced through by intermediate candle closes (true chart-accurate trendline).
+    """
+    if len(pivots) < 2:
+        return None
+    cand_pivs = pivots[-5:]
+    n = len(recent)
+    best = None
+    best_score = -1e9
+    tol = atr_val * 0.35
+
+    for a_i in range(len(cand_pivs) - 1):
+        for b_i in range(a_i + 1, len(cand_pivs)):
+            p1, p2 = cand_pivs[a_i], cand_pivs[b_i]
+            dx = p2["idx"] - p1["idx"]
+            if dx < 4:
+                continue
+            slope = (p2["price"] - p1["price"]) / dx
+            violations = 0
+            touches = 2
+            for j in range(p1["idx"] + 1, min(n, p2["idx"] + 1)):
+                line_y = p1["price"] + slope * (j - p1["idx"])
+                c = recent[j]
+                if is_upper:
+                    if c["close"] > line_y + tol:
+                        violations += 1
+                    elif abs(c["high"] - line_y) <= tol * 0.7:
+                        touches += 1
+                else:
+                    if c["close"] < line_y - tol:
+                        violations += 1
+                    elif abs(c["low"] - line_y) <= tol * 0.7:
+                        touches += 1
+            recency = p2["idx"] / max(n, 1)
+            score = touches * 8.0 + recency * 12.0 - violations * 10.0 - (0.08 * dx)
+            if score > best_score:
+                best_score = score
+                best = {"p1": p1, "p2": p2, "slope": slope, "touches": touches, "violations": violations}
+    return best
+
+
+def collect_extended_chart_and_harmonic_candidates(
     recent: List[Dict[str, Any]],
     highs: List[Dict[str, Any]],
     lows: List[Dict[str, Any]],
     current_price: float,
     bias: str,
-) -> Optional[Dict[str, Any]]:
+) -> List[Dict[str, Any]]:
     """
-    Checks extended reversal, continuation, and Harmonic (XABCD) patterns from the user's
-    19-image scalping library before falling back to channel/wedge geometry:
-    - Triple Top / Triple Bottom
-    - Bullish / Bearish Cup & Handle
-    - Bullish / Bearish Flag & Pennant
-    - Ascending / Descending / Symmetrical Triangle & Rectangle
-    - Harmonic XABCD: Gartley, Bat, Butterfly, Crab
-    - Bearish Diamond, Bearish Scallop, Bearish Island
+    Evaluates ALL extended reversal, continuation (Flags/Pennants/Triangles/Rectangles),
+    and Fibonacci XABCD Harmonic patterns with strict prior-trend, flagpole, and outer-trendline
+    validation, returning scored candidates so the cleanest & most recent pattern wins.
     """
     n = len(recent)
-    if n < 30:
-        return None
+    if n < 22:
+        return []
 
-    # --- A. TRIPLE TOP / TRIPLE BOTTOM ---
+    atr_val = _calc_local_atr(recent, 14)
+    candidates: List[Dict[str, Any]] = []
+
+    def add_cand(name: str, direction: str, confidence: int, neckline: Optional[float], summary: str, shapes: List[Dict[str, Any]], end_idx: int, priority_bonus: float = 0.0):
+        recency = max(0.0, 20.0 - ((n - 1) - end_idx) * 0.85)
+        candidates.append({
+            "score": confidence + recency + priority_bonus,
+            "end_idx": end_idx,
+            "pattern": {
+                "name": name,
+                "direction": direction,
+                "confidence": confidence,
+                "neckline": _r(neckline, current_price) if neckline is not None else None,
+                "summary": summary,
+            },
+            "shapes": shapes,
+        })
+
+    # --- A. TRIPLE TOP / TRIPLE BOTTOM (with strict prior-trend & height checks) ---
     if len(highs) >= 3 and len(lows) >= 2:
         h1, h2, h3 = highs[-3], highs[-2], highs[-1]
         top_avg = (h1["price"] + h2["price"] + h3["price"]) / 3.0
-        if max(abs(h1["price"] - top_avg), abs(h2["price"] - top_avg), abs(h3["price"] - top_avg)) / top_avg <= 0.006:
-            mid_lows = [l for l in lows if h1["idx"] < l["idx"] < h3["idx"]]
-            if mid_lows:
-                neck = min(mid_lows, key=lambda x: x["price"])
-                return {
-                    "pattern": {
-                        "name": "Triple Top (Bearish Reversal)",
-                        "direction": "BEARISH",
-                        "confidence": 85,
-                        "neckline": _r(neck["price"], current_price),
-                        "summary": f"Three consecutive rejections near {_fmt(top_avg, current_price)} — strong bearish supply ceiling with neckline at {_fmt(neck['price'], current_price)}.",
-                    },
-                    "shapes": [
+        mid_lows = [l for l in lows if h1["idx"] < l["idx"] < h3["idx"]]
+        if mid_lows:
+            neck = min(mid_lows, key=lambda x: x["price"])
+            pat_h = top_avg - neck["price"]
+            prior_lo = min(c["low"] for c in recent[max(0, h1["idx"] - 25):h1["idx"] + 1])
+            prior_up = (h1["price"] - prior_lo) >= max(atr_val * 1.4, top_avg * 0.0028)
+            tight_tops = max(abs(h1["price"] - top_avg), abs(h2["price"] - top_avg), abs(h3["price"] - top_avg)) <= min(top_avg * 0.0045, max(atr_val * 0.9, pat_h * 0.28))
+            not_broken_up = max(c["close"] for c in recent[h3["idx"]:]) <= max(h1["price"], h2["price"], h3["price"]) + atr_val * 0.5
+            if prior_up and pat_h >= max(atr_val * 1.3, top_avg * 0.0025) and tight_tops and not_broken_up and (n - 1 - h3["idx"]) <= 20:
+                add_cand(
+                    "Triple Top (Bearish Reversal)", "BEARISH", 86, neck["price"],
+                    f"After rallying from {_fmt(prior_lo, current_price)}, price rejected 3 times near {_fmt(top_avg, current_price)} — breakdown neckline at {_fmt(neck['price'], current_price)}.",
+                    [
                         {"name": "Triple Top Resistance", "color": "#ef4444", "style": "solid", "width": 2,
                          "points": [{"time": h1["time"], "value": _r(top_avg, current_price)}, {"time": recent[-1]["time"], "value": _r(top_avg, current_price)}]},
                         {"name": "Neckline", "color": "#f59e0b", "style": "dashed", "width": 2,
                          "points": [{"time": neck["time"], "value": _r(neck["price"], current_price)}, {"time": recent[-1]["time"], "value": _r(neck["price"], current_price)}]},
                     ],
-                }
+                    h3["idx"], priority_bonus=5.0,
+                )
 
     if len(lows) >= 3 and len(highs) >= 2:
         l1, l2, l3 = lows[-3], lows[-2], lows[-1]
         bot_avg = (l1["price"] + l2["price"] + l3["price"]) / 3.0
-        if max(abs(l1["price"] - bot_avg), abs(l2["price"] - bot_avg), abs(l3["price"] - bot_avg)) / max(bot_avg, 1e-6) <= 0.006:
-            mid_highs = [h for h in highs if l1["idx"] < h["idx"] < l3["idx"]]
-            if mid_highs:
-                neck = max(mid_highs, key=lambda x: x["price"])
-                return {
-                    "pattern": {
-                        "name": "Triple Bottom (Bullish Reversal)",
-                        "direction": "BULLISH",
-                        "confidence": 85,
-                        "neckline": _r(neck["price"], current_price),
-                        "summary": f"Buyers defended support 3 times near {_fmt(bot_avg, current_price)} — bullish breakout neckline at {_fmt(neck['price'], current_price)}.",
-                    },
-                    "shapes": [
+        mid_highs = [h for h in highs if l1["idx"] < h["idx"] < l3["idx"]]
+        if mid_highs:
+            neck = max(mid_highs, key=lambda x: x["price"])
+            pat_h = neck["price"] - bot_avg
+            prior_hi = max(c["high"] for c in recent[max(0, l1["idx"] - 25):l1["idx"] + 1])
+            prior_dn = (prior_hi - l1["price"]) >= max(atr_val * 1.4, bot_avg * 0.0028)
+            tight_bots = max(abs(l1["price"] - bot_avg), abs(l2["price"] - bot_avg), abs(l3["price"] - bot_avg)) <= min(bot_avg * 0.0045, max(atr_val * 0.9, pat_h * 0.28))
+            not_broken_dn = min(c["close"] for c in recent[l3["idx"]:]) >= min(l1["price"], l2["price"], l3["price"]) - atr_val * 0.5
+            if prior_dn and pat_h >= max(atr_val * 1.3, bot_avg * 0.0025) and tight_bots and not_broken_dn and (n - 1 - l3["idx"]) <= 20:
+                add_cand(
+                    "Triple Bottom (Bullish Reversal)", "BULLISH", 86, neck["price"],
+                    f"After trending down from {_fmt(prior_hi, current_price)}, buyers defended support 3 times near {_fmt(bot_avg, current_price)} — breakout neckline at {_fmt(neck['price'], current_price)}.",
+                    [
                         {"name": "Triple Bottom Support", "color": "#10b981", "style": "solid", "width": 2,
                          "points": [{"time": l1["time"], "value": _r(bot_avg, current_price)}, {"time": recent[-1]["time"], "value": _r(bot_avg, current_price)}]},
                         {"name": "Neckline", "color": "#22d3ee", "style": "dashed", "width": 2,
                          "points": [{"time": neck["time"], "value": _r(neck["price"], current_price)}, {"time": recent[-1]["time"], "value": _r(neck["price"], current_price)}]},
                     ],
-                }
+                    l3["idx"], priority_bonus=5.0,
+                )
 
     # --- B. HARMONIC XABCD PATTERNS (GARTLEY, BAT, BUTTERFLY, CRAB) ---
-    # Merge alternating highs & lows chronologically to extract last 5 X-A-B-C-D swings
     pivots = sorted(
         [dict(p, kind="H") for p in highs] + [dict(p, kind="L") for p in lows],
         key=lambda x: x["idx"],
@@ -424,7 +497,7 @@ def detect_extended_chart_and_harmonic_patterns(
         ab = abs(B["price"] - A["price"])
         bc = abs(C["price"] - B["price"])
         ad = abs(D["price"] - A["price"])
-        if xa > 1e-6 and ab > 1e-6:
+        if xa >= atr_val * 2.0 and ab >= atr_val * 0.8:
             ab_xa = ab / xa
             bc_ab = bc / ab
             ad_xa = ad / xa
@@ -440,183 +513,203 @@ def detect_extended_chart_and_harmonic_patterns(
             elif 0.38 <= ab_xa <= 0.66 and 0.38 <= bc_ab <= 0.89 and 1.50 <= ad_xa <= 1.72:
                 harm_name = f"Harmonic Crab ({harm_dir})"
 
-            if harm_name and (n - 1 - D["idx"]) <= 18:
-                return {
-                    "pattern": {
-                        "name": harm_name,
-                        "direction": harm_dir,
-                        "confidence": 83,
-                        "neckline": _r(B["price"], current_price),
-                        "summary": f"{harm_name} completed at Point D ({_fmt(D['price'], current_price)}) with Fibonacci AB/XA={ab_xa:.2f}, AD/XA={ad_xa:.2f}.",
-                    },
-                    "shapes": [
-                        {"name": harm_name, "color": "#22d3ee" if is_bull_harm else "#f43f5e", "style": "solid", "width": 2,
-                         "points": [{"time": pt["time"], "value": _r(pt["price"], current_price)} for pt in (X, A, B, C, D)]},
-                    ],
-                }
+            if harm_name and (n - 1 - D["idx"]) <= 15:
+                add_cand(
+                    harm_name, harm_dir, 84, B["price"],
+                    f"{harm_name} completed at Point D ({_fmt(D['price'], current_price)}) with Fibonacci AB/XA={ab_xa:.2f}, AD/XA={ad_xa:.2f}.",
+                    [{"name": harm_name, "color": "#22d3ee" if is_bull_harm else "#f43f5e", "style": "solid", "width": 2,
+                      "points": [{"time": pt["time"], "value": _r(pt["price"], current_price)} for pt in (X, A, B, C, D)]}],
+                    D["idx"], priority_bonus=3.0,
+                )
 
-    # --- C. BULLISH / BEARISH FLAG & PENNANT ---
-    if len(highs) >= 2 and len(lows) >= 2:
-        h1, h2 = highs[-2], highs[-1]
-        l1, l2 = lows[-2], lows[-1]
+    # --- C. BULLISH / BEARISH FLAG & PENNANT (Exact Flagpole + Parallel/Converging Channel + <=55% Retrace) ---
+    upper_tl = _best_outer_trendline(recent, highs, is_upper=True, atr_val=atr_val)
+    lower_tl = _best_outer_trendline(recent, lows, is_upper=False, atr_val=atr_val)
+
+    if upper_tl and lower_tl:
+        h1, h2, h_slope = upper_tl["p1"], upper_tl["p2"], upper_tl["slope"]
+        l1, l2, l_slope = lower_tl["p1"], lower_tl["p2"], lower_tl["slope"]
         consol_start = min(h1["idx"], l1["idx"])
-        if consol_start >= 10:
-            pole_start_p = recent[max(0, consol_start - 12)]["close"]
-            pole_end_p = recent[consol_start]["close"]
-            pole_pct = ((pole_end_p - pole_start_p) / max(pole_start_p, 1e-6)) * 100.0
-            h_slope = (h2["price"] - h1["price"]) / max(1, h2["idx"] - h1["idx"])
-            l_slope = (l2["price"] - l1["price"]) / max(1, l2["idx"] - l1["idx"])
+        consol_end = max(h2["idx"], l2["idx"])
+        consol_len = consol_end - consol_start
+        last_idx = n - 1
+        last_t = recent[-1]["time"]
 
-            # Bullish Flag (strong impulse up, tight downward-sloping parallel channel)
-            if pole_pct >= 0.45 and h_slope < 0 and l_slope < 0:
-                return {
-                    "pattern": {
-                        "name": "Bullish Flag (Continuation)",
-                        "direction": "BULLISH",
-                        "confidence": 80,
-                        "neckline": _r(h2["price"], current_price),
-                        "summary": f"Strong upward flagpole (+{pole_pct:.2f}%) followed by orderly downward flag channel — breakout above {_fmt(h2['price'], current_price)} continues uptrend.",
-                    },
-                    "shapes": [
-                        {"name": "Flag Upper", "color": "#10b981", "style": "solid", "width": 2,
-                         "points": [{"time": h1["time"], "value": _r(h1["price"], current_price)}, {"time": h2["time"], "value": _r(h2["price"], current_price)}]},
-                        {"name": "Flag Lower", "color": "#22d3ee", "style": "solid", "width": 2,
-                         "points": [{"time": l1["time"], "value": _r(l1["price"], current_price)}, {"time": l2["time"], "value": _r(l2["price"], current_price)}]},
-                    ],
-                }
-            # Bearish Flag (strong impulse down, tight upward-sloping parallel channel)
-            if pole_pct <= -0.45 and h_slope > 0 and l_slope > 0:
-                return {
-                    "pattern": {
-                        "name": "Bearish Flag (Continuation)",
-                        "direction": "BEARISH",
-                        "confidence": 80,
-                        "neckline": _r(l2["price"], current_price),
-                        "summary": f"Sharp downward flagpole ({pole_pct:.2f}%) followed by weak upward flag bounce — breakdown below {_fmt(l2['price'], current_price)} resumes drop.",
-                    },
-                    "shapes": [
-                        {"name": "Flag Upper", "color": "#f59e0b", "style": "solid", "width": 2,
-                         "points": [{"time": h1["time"], "value": _r(h1["price"], current_price)}, {"time": h2["time"], "value": _r(h2["price"], current_price)}]},
-                        {"name": "Flag Lower", "color": "#ef4444", "style": "solid", "width": 2,
-                         "points": [{"time": l1["time"], "value": _r(l1["price"], current_price)}, {"time": l2["time"], "value": _r(l2["price"], current_price)}]},
-                    ],
-                }
-            # Bullish / Bearish Pennant (strong pole + tight converging triangle)
-            if abs(pole_pct) >= 0.45 and h_slope < 0 and l_slope > 0:
-                p_dir = "BULLISH" if pole_pct > 0 else "BEARISH"
-                return {
-                    "pattern": {
-                        "name": f"{'Bullish' if p_dir == 'BULLISH' else 'Bearish'} Pennant (Continuation)",
-                        "direction": p_dir,
-                        "confidence": 79,
-                        "neckline": _r(h2["price"] if p_dir == "BULLISH" else l2["price"], current_price),
-                        "summary": f"Sharp impulse ({pole_pct:+.2f}%) coiling into a tight converging pennant — watch breakout & retest.",
-                    },
-                    "shapes": [
-                        {"name": "Pennant Upper", "color": "#ef4444", "style": "solid", "width": 2,
-                         "points": [{"time": h1["time"], "value": _r(h1["price"], current_price)}, {"time": h2["time"], "value": _r(h2["price"], current_price)}]},
-                        {"name": "Pennant Lower", "color": "#10b981", "style": "solid", "width": 2,
-                         "points": [{"time": l1["time"], "value": _r(l1["price"], current_price)}, {"time": l2["time"], "value": _r(l2["price"], current_price)}]},
-                    ],
-                }
+        def _tl_points(p1: Dict[str, Any], p2: Dict[str, Any], slope: float) -> List[Dict[str, Any]]:
+            y_end = p2["price"] + slope * (last_idx - p2["idx"])
+            max_p = max(c["high"] for c in recent) * 1.02
+            min_p = min(c["low"] for c in recent) * 0.98
+            y_end = max(min_p, min(max_p, y_end))
+            pts = [
+                {"time": p1["time"], "value": _r(p1["price"], current_price)},
+                {"time": p2["time"], "value": _r(p2["price"], current_price)},
+            ]
+            if p2["time"] < last_t:
+                pts.append({"time": last_t, "value": _r(y_end, current_price)})
+            return pts
+
+        if consol_start >= 6 and 4 <= consol_len <= 34 and (last_idx - consol_end) <= 14:
+            pole_slice = recent[max(0, consol_start - 16):consol_start + 1]
+            pole_low_bar = min(pole_slice, key=lambda c: c["low"])
+            pole_high_bar = max(pole_slice, key=lambda c: c["high"])
+            pole_low_idx = recent.index(pole_low_bar)
+            pole_high_idx = recent.index(pole_high_bar)
+            consol_bars = recent[consol_start:]
+            consol_low = min(c["low"] for c in consol_bars)
+            consol_high = max(c["high"] for c in consol_bars)
+
+            # 1) Bullish Flag: Pole UP (low before high, height >= 2.2 ATR) + tight parallel downward channel (retrace <= 55%)
+            up_pole_h = pole_high_bar["high"] - pole_low_bar["low"]
+            if pole_low_idx < pole_high_idx and up_pole_h >= max(atr_val * 2.2, current_price * 0.0038):
+                retrace_ratio = (pole_high_bar["high"] - consol_low) / max(up_pole_h, 1e-6)
+                if h_slope < 0 and l_slope < 0 and retrace_ratio <= 0.55:
+                    slope_ratio = abs(h_slope) / max(abs(l_slope), 1e-9)
+                    if 0.35 <= slope_ratio <= 2.8:
+                        breakout_lvl = h2["price"] + h_slope * (last_idx - h2["idx"])
+                        add_cand(
+                            "Bullish Flag (Continuation)", "BULLISH", 85, breakout_lvl,
+                            f"Strong upward flagpole ({_fmt(pole_low_bar['low'], current_price)} → {_fmt(pole_high_bar['high'], current_price)}) with shallow {retrace_ratio*100:.0f}% downward flag channel — breakout above {_fmt(breakout_lvl, current_price)} continues uptrend.",
+                            [
+                                {"name": "Bull Flagpole", "color": "#f5b942", "style": "dashed", "width": 2,
+                                 "points": [{"time": pole_low_bar["time"], "value": _r(pole_low_bar["low"], current_price)}, {"time": pole_high_bar["time"], "value": _r(pole_high_bar["high"], current_price)}]},
+                                {"name": "Flag Upper", "color": "#10b981", "style": "solid", "width": 2, "points": _tl_points(h1, h2, h_slope)},
+                                {"name": "Flag Lower", "color": "#22d3ee", "style": "solid", "width": 2, "points": _tl_points(l1, l2, l_slope)},
+                            ],
+                            consol_end, priority_bonus=8.0,
+                        )
+                elif h_slope < 0 and l_slope > 0 and retrace_ratio <= 0.50:
+                    breakout_lvl = h2["price"] + h_slope * (last_idx - h2["idx"])
+                    add_cand(
+                        "Bullish Pennant (Continuation)", "BULLISH", 83, breakout_lvl,
+                        f"Sharp upward flagpole ({_fmt(pole_low_bar['low'], current_price)} → {_fmt(pole_high_bar['high'], current_price)}) coiling into a tight symmetrical pennant — watch breakout & retest above {_fmt(breakout_lvl, current_price)}.",
+                        [
+                            {"name": "Bull Pole", "color": "#f5b942", "style": "dashed", "width": 2,
+                             "points": [{"time": pole_low_bar["time"], "value": _r(pole_low_bar["low"], current_price)}, {"time": pole_high_bar["time"], "value": _r(pole_high_bar["high"], current_price)}]},
+                            {"name": "Pennant Upper", "color": "#ef4444", "style": "solid", "width": 2, "points": _tl_points(h1, h2, h_slope)},
+                            {"name": "Pennant Lower", "color": "#10b981", "style": "solid", "width": 2, "points": _tl_points(l1, l2, l_slope)},
+                        ],
+                        consol_end, priority_bonus=3.0,
+                    )
+
+            # 2) Bearish Flag: Pole DOWN (high before low, height >= 2.2 ATR) + tight parallel upward channel (retrace <= 55%)
+            dn_pole_h = pole_high_bar["high"] - pole_low_bar["low"]
+            if pole_high_idx < pole_low_idx and dn_pole_h >= max(atr_val * 2.2, current_price * 0.0038):
+                retrace_ratio = (consol_high - pole_low_bar["low"]) / max(dn_pole_h, 1e-6)
+                if h_slope > 0 and l_slope > 0 and retrace_ratio <= 0.55:
+                    slope_ratio = abs(h_slope) / max(abs(l_slope), 1e-9)
+                    if 0.35 <= slope_ratio <= 2.8:
+                        breakdown_lvl = l2["price"] + l_slope * (last_idx - l2["idx"])
+                        add_cand(
+                            "Bearish Flag (Continuation)", "BEARISH", 85, breakdown_lvl,
+                            f"Sharp downward flagpole ({_fmt(pole_high_bar['high'], current_price)} → {_fmt(pole_low_bar['low'], current_price)}) with weak {retrace_ratio*100:.0f}% upward flag bounce — breakdown below {_fmt(breakdown_lvl, current_price)} resumes drop.",
+                            [
+                                {"name": "Bear Flagpole", "color": "#f5b942", "style": "dashed", "width": 2,
+                                 "points": [{"time": pole_high_bar["time"], "value": _r(pole_high_bar["high"], current_price)}, {"time": pole_low_bar["time"], "value": _r(pole_low_bar["low"], current_price)}]},
+                                {"name": "Flag Upper", "color": "#f59e0b", "style": "solid", "width": 2, "points": _tl_points(h1, h2, h_slope)},
+                                {"name": "Flag Lower", "color": "#ef4444", "style": "solid", "width": 2, "points": _tl_points(l1, l2, l_slope)},
+                            ],
+                            consol_end, priority_bonus=8.0,
+                        )
+                elif h_slope < 0 and l_slope > 0 and retrace_ratio <= 0.50:
+                    breakdown_lvl = l2["price"] + l_slope * (last_idx - l2["idx"])
+                    add_cand(
+                        "Bearish Pennant (Continuation)", "BEARISH", 83, breakdown_lvl,
+                        f"Sharp downward flagpole ({_fmt(pole_high_bar['high'], current_price)} → {_fmt(pole_low_bar['low'], current_price)}) coiling into a tight pennant — watch breakdown & retest below {_fmt(breakdown_lvl, current_price)}.",
+                        [
+                            {"name": "Bear Pole", "color": "#f5b942", "style": "dashed", "width": 2,
+                             "points": [{"time": pole_high_bar["time"], "value": _r(pole_high_bar["high"], current_price)}, {"time": pole_low_bar["time"], "value": _r(pole_low_bar["low"], current_price)}]},
+                            {"name": "Pennant Upper", "color": "#ef4444", "style": "solid", "width": 2, "points": _tl_points(h1, h2, h_slope)},
+                            {"name": "Pennant Lower", "color": "#10b981", "style": "solid", "width": 2, "points": _tl_points(l1, l2, l_slope)},
+                        ],
+                        consol_end, priority_bonus=3.0,
+                    )
 
         # --- D. ASCENDING / DESCENDING TRIANGLE & RECTANGLE ---
-        h_flat = abs(h2["price"] - h1["price"]) / max(h1["price"], 1e-6) <= 0.0035
-        l_flat = abs(l2["price"] - l1["price"]) / max(l1["price"], 1e-6) <= 0.0035
-        if h_flat and l_flat:
-            return {
-                "pattern": {
-                    "name": f"Rectangle Consolidation ({bias} Breakout Watch)",
-                    "direction": bias,
-                    "confidence": 76,
-                    "neckline": _r(h2["price"] if bias == "BULLISH" else l2["price"], current_price),
-                    "summary": f"Horizontal Rectangle between resistance {_fmt(h2['price'], current_price)} and support {_fmt(l2['price'], current_price)} — trade confirmed breakout & retest.",
-                },
-                "shapes": [
+        h_flat = abs(h2["price"] - h1["price"]) <= min(h1["price"] * 0.0028, atr_val * 0.75)
+        l_flat = abs(l2["price"] - l1["price"]) <= min(l1["price"] * 0.0028, atr_val * 0.75)
+        if h_flat and l_flat and (h2["price"] - l2["price"]) >= atr_val * 1.4:
+            add_cand(
+                f"Rectangle Consolidation ({bias} Breakout Watch)", bias, 77,
+                h2["price"] if bias == "BULLISH" else l2["price"],
+                f"Horizontal Rectangle between resistance {_fmt(h2['price'], current_price)} and support {_fmt(l2['price'], current_price)} — trade confirmed breakout & retest.",
+                [
                     {"name": "Rectangle Top", "color": "#ef4444", "style": "dashed", "width": 2,
-                     "points": [{"time": h1["time"], "value": _r(h2["price"], current_price)}, {"time": recent[-1]["time"], "value": _r(h2["price"], current_price)}]},
+                     "points": [{"time": h1["time"], "value": _r(h2["price"], current_price)}, {"time": last_t, "value": _r(h2["price"], current_price)}]},
                     {"name": "Rectangle Bottom", "color": "#10b981", "style": "dashed", "width": 2,
-                     "points": [{"time": l1["time"], "value": _r(l2["price"], current_price)}, {"time": recent[-1]["time"], "value": _r(l2["price"], current_price)}]},
+                     "points": [{"time": l1["time"], "value": _r(l2["price"], current_price)}, {"time": last_t, "value": _r(l2["price"], current_price)}]},
                 ],
-            }
-        if h_flat and l2["price"] > l1["price"] * 1.0015:
-            return {
-                "pattern": {
-                    "name": "Ascending Triangle (Bullish Continuation)",
-                    "direction": "BULLISH",
-                    "confidence": 81,
-                    "neckline": _r(h2["price"], current_price),
-                    "summary": f"Flat resistance near {_fmt(h2['price'], current_price)} pressured by rising higher lows ({_fmt(l1['price'], current_price)} → {_fmt(l2['price'], current_price)}).",
-                },
-                "shapes": [
+                consol_end,
+            )
+        elif h_flat and l2["price"] > l1["price"] + atr_val * 0.55:
+            add_cand(
+                "Ascending Triangle (Bullish Continuation)", "BULLISH", 82, h2["price"],
+                f"Flat resistance near {_fmt(h2['price'], current_price)} pressured by rising higher lows ({_fmt(l1['price'], current_price)} → {_fmt(l2['price'], current_price)}).",
+                [
                     {"name": "Flat Resistance", "color": "#f59e0b", "style": "solid", "width": 2,
-                     "points": [{"time": h1["time"], "value": _r(h2["price"], current_price)}, {"time": recent[-1]["time"], "value": _r(h2["price"], current_price)}]},
-                    {"name": "Rising Support", "color": "#10b981", "style": "solid", "width": 2,
-                     "points": [{"time": l1["time"], "value": _r(l1["price"], current_price)}, {"time": l2["time"], "value": _r(l2["price"], current_price)}]},
+                     "points": [{"time": h1["time"], "value": _r(h2["price"], current_price)}, {"time": last_t, "value": _r(h2["price"], current_price)}]},
+                    {"name": "Rising Support", "color": "#10b981", "style": "solid", "width": 2, "points": _tl_points(l1, l2, l_slope)},
                 ],
-            }
-        if l_flat and h2["price"] < h1["price"] * 0.9985:
-            return {
-                "pattern": {
-                    "name": "Descending Triangle (Bearish Continuation)",
-                    "direction": "BEARISH",
-                    "confidence": 81,
-                    "neckline": _r(l2["price"], current_price),
-                    "summary": f"Flat support near {_fmt(l2['price'], current_price)} pressured by descending lower highs ({_fmt(h1['price'], current_price)} → {_fmt(h2['price'], current_price)}).",
-                },
-                "shapes": [
-                    {"name": "Descending Resistance", "color": "#ef4444", "style": "solid", "width": 2,
-                     "points": [{"time": h1["time"], "value": _r(h1["price"], current_price)}, {"time": h2["time"], "value": _r(h2["price"], current_price)}]},
+                consol_end, priority_bonus=2.0,
+            )
+        elif l_flat and h2["price"] < h1["price"] - atr_val * 0.55:
+            add_cand(
+                "Descending Triangle (Bearish Continuation)", "BEARISH", 82, l2["price"],
+                f"Flat support near {_fmt(l2['price'], current_price)} pressured by descending lower highs ({_fmt(h1['price'], current_price)} → {_fmt(h2['price'], current_price)}).",
+                [
+                    {"name": "Descending Resistance", "color": "#ef4444", "style": "solid", "width": 2, "points": _tl_points(h1, h2, h_slope)},
                     {"name": "Flat Support", "color": "#f59e0b", "style": "solid", "width": 2,
-                     "points": [{"time": l1["time"], "value": _r(l2["price"], current_price)}, {"time": recent[-1]["time"], "value": _r(l2["price"], current_price)}]},
+                     "points": [{"time": l1["time"], "value": _r(l2["price"], current_price)}, {"time": last_t, "value": _r(l2["price"], current_price)}]},
                 ],
-            }
+                consol_end, priority_bonus=2.0,
+            )
 
     # --- E. BULLISH / INVERTED CUP & HANDLE ---
     if len(highs) >= 2 and len(lows) >= 2:
         h_left, h_right = highs[-2], highs[-1]
         cup_lows = [l for l in lows if h_left["idx"] < l["idx"] < h_right["idx"]]
-        if cup_lows and abs(h_left["price"] - h_right["price"]) / max(h_left["price"], 1e-6) <= 0.008 and (h_right["idx"] - h_left["idx"]) >= 12:
+        if cup_lows and abs(h_left["price"] - h_right["price"]) / max(h_left["price"], 1e-6) <= 0.005 and (h_right["idx"] - h_left["idx"]) >= 12:
             cup_bot = min(cup_lows, key=lambda x: x["price"])
             handle_low = min(c["low"] for c in recent[h_right["idx"]:])
             cup_depth = h_right["price"] - cup_bot["price"]
-            if cup_depth > 0 and (h_right["price"] - handle_low) <= cup_depth * 0.45:
-                return {
-                    "pattern": {
-                        "name": "Bullish Cup & Handle",
-                        "direction": "BULLISH",
-                        "confidence": 82,
-                        "neckline": _r(h_right["price"], current_price),
-                        "summary": f"Rounded cup base at {_fmt(cup_bot['price'], current_price)} with shallow handle pullback — break above {_fmt(h_right['price'], current_price)} targets measured rally.",
-                    },
-                    "shapes": [
-                        {"name": "Cup Rim", "color": "#10b981", "style": "dashed", "width": 2,
-                         "points": [{"time": h_left["time"], "value": _r(h_right["price"], current_price)}, {"time": recent[-1]["time"], "value": _r(h_right["price"], current_price)}]},
-                    ],
-                }
+            if cup_depth >= atr_val * 1.8 and (h_right["price"] - handle_low) <= cup_depth * 0.42 and (n - 1 - h_right["idx"]) <= 14:
+                add_cand(
+                    "Bullish Cup & Handle", "BULLISH", 82, h_right["price"],
+                    f"Rounded cup base at {_fmt(cup_bot['price'], current_price)} with shallow handle pullback — break above {_fmt(h_right['price'], current_price)} targets measured rally.",
+                    [{"name": "Cup Rim", "color": "#10b981", "style": "dashed", "width": 2,
+                      "points": [{"time": h_left["time"], "value": _r(h_right["price"], current_price)}, {"time": recent[-1]["time"], "value": _r(h_right["price"], current_price)}]}],
+                    h_right["idx"],
+                )
 
         l_left, l_right = lows[-2], lows[-1]
         inv_highs = [h for h in highs if l_left["idx"] < h["idx"] < l_right["idx"]]
-        if inv_highs and abs(l_left["price"] - l_right["price"]) / max(l_left["price"], 1e-6) <= 0.008 and (l_right["idx"] - l_left["idx"]) >= 12:
+        if inv_highs and abs(l_left["price"] - l_right["price"]) / max(l_left["price"], 1e-6) <= 0.005 and (l_right["idx"] - l_left["idx"]) >= 12:
             cup_top = max(inv_highs, key=lambda x: x["price"])
             handle_hi = max(c["high"] for c in recent[l_right["idx"]:])
             cup_depth = cup_top["price"] - l_right["price"]
-            if cup_depth > 0 and (handle_hi - l_right["price"]) <= cup_depth * 0.45:
-                return {
-                    "pattern": {
-                        "name": "Inverted / Bearish Cup & Handle",
-                        "direction": "BEARISH",
-                        "confidence": 82,
-                        "neckline": _r(l_right["price"], current_price),
-                        "summary": f"Rounded arch top at {_fmt(cup_top['price'], current_price)} with weak handle bounce — break below {_fmt(l_right['price'], current_price)} continues drop.",
-                    },
-                    "shapes": [
-                        {"name": "Inverted Cup Rim", "color": "#ef4444", "style": "dashed", "width": 2,
-                         "points": [{"time": l_left["time"], "value": _r(l_right["price"], current_price)}, {"time": recent[-1]["time"], "value": _r(l_right["price"], current_price)}]},
-                    ],
-                }
+            if cup_depth >= atr_val * 1.8 and (handle_hi - l_right["price"]) <= cup_depth * 0.42 and (n - 1 - l_right["idx"]) <= 14:
+                add_cand(
+                    "Inverted / Bearish Cup & Handle", "BEARISH", 82, l_right["price"],
+                    f"Rounded arch top at {_fmt(cup_top['price'], current_price)} with weak handle bounce — break below {_fmt(l_right['price'], current_price)} continues drop.",
+                    [{"name": "Inverted Cup Rim", "color": "#ef4444", "style": "dashed", "width": 2,
+                      "points": [{"time": l_left["time"], "value": _r(l_right["price"], current_price)}, {"time": recent[-1]["time"], "value": _r(l_right["price"], current_price)}]}],
+                    l_right["idx"],
+                )
 
-    return None
+    return candidates
+
+
+def detect_extended_chart_and_harmonic_patterns(
+    recent: List[Dict[str, Any]],
+    highs: List[Dict[str, Any]],
+    lows: List[Dict[str, Any]],
+    current_price: float,
+    bias: str,
+) -> Optional[Dict[str, Any]]:
+    cands = collect_extended_chart_and_harmonic_candidates(recent, highs, lows, current_price, bias)
+    if not cands:
+        return None
+    best = max(cands, key=lambda x: x["score"])
+    return {"pattern": best["pattern"], "shapes": best["shapes"]}
 
 
 # ============================================================================
@@ -837,23 +930,24 @@ def evaluate_sniper_confluence(
     })
 
     passed_count = sum(1 for c in checks if c["passed"])
-    # High-confluence sniper trigger requires >= 4 of 6 checks AND score >= 70 (and strict R:R > 3)
-    if passed_count >= 5 and score >= 85 and c6_pass:
-        grade = "A+ SNIPER READY"
+    # STRICT >= 94% SETUP QUALITY GATE (NEVER emit a signal even slightly below 94%!)
+    MIN_REQUIRED_SCORE = 94
+    if score >= MIN_REQUIRED_SCORE and passed_count == len(checks) and c6_pass:
+        grade = f"A++ ELITE ({score}% >= 94%)"
         status = "SIGNAL_READY"
-        advice = "Elite multi-pillar confluence aligned (Pattern + Candle + Retest + Zone + >3R). Ready to lock & execute."
-    elif passed_count >= 4 and score >= 70 and c6_pass:
-        grade = "A- SNIPER SETUP"
-        status = "SIGNAL_READY"
-        advice = "Strong confluence aligned. Wait for candle close confirmation at Entry Zone before entering."
+        advice = "All 6 institutional sniper pillars aligned (>= 94% setup quality, >3:1 R:R across TPs). Official signal unlocked."
     else:
-        grade = "STANDBY — WAIT"
-        status = "WAIT_FOR_CONFLUENCE"
-        missing = [c["label"] for c in checks if not c["passed"]][:2]
-        advice = f"No forced trade (max 7/day sniper discipline). Waiting for: {', '.join(missing)}."
+        grade = f"STANDBY ({score}% < 94%)"
+        status = "NO_SIGNAL_BELOW_94"
+        missing = [c["label"] for c in checks if not c["passed"]][:3]
+        advice = (
+            f"Strict >= 94% Quality Gate Active (current setup: {score}% — below 94% threshold). "
+            f"NO SIGNAL emitted. Patiently waiting for: {', '.join(missing) if missing else 'full 6/6 confluence'}."
+        )
 
     return {
         "confluence_score": score,
+        "min_required_score": MIN_REQUIRED_SCORE,
         "passed_count": passed_count,
         "total_checks": len(checks),
         "grade": grade,
