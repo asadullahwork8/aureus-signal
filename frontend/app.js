@@ -17,145 +17,93 @@ const state = {
 };
 window.state = state;
 
-const LOCKED_SIGNALS_KEY = "aureus_locked_signals_v1";
-const DAILY_QUOTA_KEY = "aureus_daily_quota_v1";
-const MAX_DAILY_SIGNALS = 7;
+const CHART_OVERLAYS_KEY = "aureus_chart_overlays_v6";
+const DEFAULT_CHART_OVERLAYS = {
+  chkTpSl: true,
+  chkVwap: false,
+  chkEmas: false,
+  chkSupertrend: false,
+  chkVp: false,
+  chkPatterns: false,
+  chkStructure: false,
+};
 
-function getUtcDateStr() {
-  return new Date().toISOString().slice(0, 10);
-}
-
-function loadDailyQuota() {
-  const today = getUtcDateStr();
+function loadChartOverlays() {
   try {
-    const raw = JSON.parse(localStorage.getItem(DAILY_QUOTA_KEY) || "null");
-    if (raw && raw.date === today && Array.isArray(raw.log)) return raw;
-  } catch (_) {}
-  return { date: today, count: 0, log: [] };
-}
-
-function incrementDailyQuota(symbol, side, entryMid) {
-  const q = loadDailyQuota();
-  if (q.count >= MAX_DAILY_SIGNALS) return q;
-  q.count += 1;
-  q.log.unshift({
-    time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-    symbol,
-    side,
-    entry: entryMid,
-  });
-  localStorage.setItem(DAILY_QUOTA_KEY, JSON.stringify(q));
-  return q;
-}
-
-function loadLockedSignals() {
-  try {
-    const raw = JSON.parse(localStorage.getItem(LOCKED_SIGNALS_KEY) || "{}");
-    if (raw && typeof raw === "object") return raw;
-  } catch (_) {}
-  return {};
-}
-
-function saveLockedSignals(map) {
-  localStorage.setItem(LOCKED_SIGNALS_KEY, JSON.stringify(map));
-}
-
-function getSignalLockKey() {
-  return `${state.asset}:${state.exchange}:${state.market}:${state.mode}:${state.timeframe}`;
-}
-
-function getOrLockActivePlans(freshPlans, currentPrice, sniperGate = null) {
-  const key = getSignalLockKey();
-  const map = loadLockedSignals();
-  let rec = map[key];
-  const quota = loadDailyQuota();
-
-  // If already locked today with valid >3R targets, NEVER change TPs mid-trade!
-  if (rec && rec.plans && rec.plans.primary && (rec.plans.primary.rr_tp3 || 0) >= 3.0) {
-    return rec;
-  }
-
-  // Respect hard Max 7 Signals / Day discipline!
-  const isSniperReady = sniperGate ? (sniperGate.status === "SIGNAL_READY") : true;
-  if (quota.count >= MAX_DAILY_SIGNALS) {
-    return {
-      lockedAt: "DAILY CAP REACHED (7/7)",
-      lockedPrice: currentPrice,
-      plans: JSON.parse(JSON.stringify(freshPlans)),
-      progress: { tp1Hit: false, tp2Hit: false, tp3Hit: false, tp4Hit: false, slHit: false },
-      capped: true,
-      standby: true,
-    };
-  }
-
-  // If Sniper Gate is in STANDBY (waiting for full confluence), show Watchlist Plan without burning daily quota!
-  if (!isSniperReady) {
-    return {
-      lockedAt: "STANDBY · AWAITING A+ CONFLUENCE",
-      lockedPrice: currentPrice,
-      plans: JSON.parse(JSON.stringify(freshPlans)),
-      progress: { tp1Hit: false, tp2Hit: false, tp3Hit: false, tp4Hit: false, slHit: false },
-      capped: false,
-      standby: true,
-    };
-  }
-
-  // A+ Sniper Signal Ready & under 7/day cap -> LOCK IT and record in today's quota!
-  rec = {
-    lockedAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
-    lockedPrice: currentPrice,
-    plans: JSON.parse(JSON.stringify(freshPlans)),
-    progress: { tp1Hit: false, tp2Hit: false, tp3Hit: false, tp4Hit: false, slHit: false },
-    capped: false,
-    standby: false,
-  };
-  map[key] = rec;
-  saveLockedSignals(map);
-  incrementDailyQuota(state.asset, freshPlans.primary?.side || "SELL", freshPlans.primary?.entry_mid);
-  return rec;
-}
-
-function forceUnlockAndRelock() {
-  const quota = loadDailyQuota();
-  if (quota.count >= MAX_DAILY_SIGNALS) {
-    if (window.AureusAlerts) {
-      alert("Daily Sniper Limit Reached (7 / 7 signals today). Protect your capital — quota resets at 00:00 UTC.");
+    const raw = JSON.parse(localStorage.getItem(CHART_OVERLAYS_KEY) || "null");
+    if (raw && typeof raw === "object") {
+      return { ...DEFAULT_CHART_OVERLAYS, ...raw };
     }
-    return;
-  }
-  const key = getSignalLockKey();
-  const map = loadLockedSignals();
-  delete map[key];
-  saveLockedSignals(map);
-  fetchDashboard(true);
+  } catch (_) {}
+  return { ...DEFAULT_CHART_OVERLAYS };
 }
 
-function updateLockedSignalProgress(livePrice) {
-  if (!livePrice || !state.data?.analysis) return;
-  const key = getSignalLockKey();
-  const map = loadLockedSignals();
-  const rec = map[key];
-  if (!rec || !rec.plans) return;
-  const plan = rec.plans[state.selectedPlanKey];
-  if (!plan) return;
+function saveChartOverlays() {
+  const prefs = {};
+  Object.keys(DEFAULT_CHART_OVERLAYS).forEach((id) => {
+    const el = document.getElementById(id);
+    prefs[id] = el ? !!el.checked : DEFAULT_CHART_OVERLAYS[id];
+  });
+  localStorage.setItem(CHART_OVERLAYS_KEY, JSON.stringify(prefs));
+}
+
+function applySavedOverlayCheckboxes() {
+  const prefs = loadChartOverlays();
+  Object.entries(prefs).forEach(([id, checked]) => {
+    const el = document.getElementById(id);
+    if (el) el.checked = !!checked;
+  });
+}
+
+function getSharedOfficialSignal(a) {
+  if (!a) return null;
+  if (a.shared_signal && a.shared_signal.plan) return a.shared_signal;
+  if (a.plans?.primary) {
+    return {
+      signal_id: `${a.symbol || "ASSET"}-${(a.timeframe || "15M").toUpperCase()}`,
+      locked_at_utc: "LIVE",
+      locked_price: a.current_price,
+      plan: a.plans.primary,
+      progress: { tp1Hit: false, tp2Hit: false, tp3Hit: false, tp4Hit: false, slHit: false, status: "ACTIVE" },
+      daily_count: 1,
+      max_daily: 7,
+      shared_for_all_users: true,
+    };
+  }
+  return null;
+}
+
+window.getActiveLockedPlan = () => getSharedOfficialSignal(state.data?.analysis)?.plan || null;
+
+function updateLiveSharedProgress(livePrice) {
+  const a = state.data?.analysis;
+  const sig = getSharedOfficialSignal(a);
+  if (!livePrice || !sig || !sig.plan) return;
+  const plan = sig.plan;
+  const prog = sig.progress || (sig.progress = { tp1Hit: false, tp2Hit: false, tp3Hit: false, tp4Hit: false, slHit: false, status: "ACTIVE" });
+  if (prog.status === "COMPLETED" || prog.status === "STOPPED" || prog.status === "BE_CLOSED") return;
+
   const p = Number(livePrice);
   const isBuy = plan.side === "BUY";
-  const prog = rec.progress || { tp1Hit: false, tp2Hit: false, tp3Hit: false, tp4Hit: false, slHit: false };
   let changed = false;
 
-  if (!prog.slHit && !prog.tp3Hit) {
+  if (!prog.tp1Hit && (isBuy ? p <= plan.stop_loss : p >= plan.stop_loss)) {
+    prog.slHit = true;
+    prog.status = "STOPPED";
+    changed = true;
+  } else {
     if (!prog.tp1Hit && (isBuy ? p >= plan.tp1 : p <= plan.tp1)) { prog.tp1Hit = true; changed = true; }
     if (!prog.tp2Hit && (isBuy ? p >= plan.tp2 : p <= plan.tp2)) { prog.tp2Hit = true; changed = true; }
     if (!prog.tp3Hit && (isBuy ? p >= plan.tp3 : p <= plan.tp3)) { prog.tp3Hit = true; changed = true; }
-    if (plan.tp4 && !prog.tp4Hit && (isBuy ? p >= plan.tp4 : p <= plan.tp4)) { prog.tp4Hit = true; changed = true; }
-    if (!prog.tp1Hit && (isBuy ? p <= plan.stop_loss : p >= plan.stop_loss)) { prog.slHit = true; changed = true; }
+    if (plan.tp4 && !prog.tp4Hit && (isBuy ? p >= plan.tp4 : p <= plan.tp4)) {
+      prog.tp4Hit = true;
+      prog.status = "COMPLETED";
+      changed = true;
+    }
   }
 
   if (changed) {
-    rec.progress = prog;
-    map[key] = rec;
-    saveLockedSignals(map);
-    renderSignalAndPlan(state.data.analysis);
+    renderSignalAndPlan(a);
   }
 }
 
@@ -167,15 +115,14 @@ let ema200Series = null;
 let vwapSeries = null;
 let supertrendSeries = null;
 let patternShapeSeries = [];
-let projectedPathSeries = null;
 let activePriceLines = [];
 let livePriceLine = null;
 
-// Synchronized Indicator Sub-Panes (RSI, MACD, Stoch RSI)
+// Synchronized RSI (14) Sub-Pane only (MACD & Stoch RSI removed)
 let rsiChart = null, rsiSeries = null;
-let macdChart = null, macdLineSeries = null, macdSigSeries = null, macdHistSeries = null;
-let stochChart = null, stochKSeries = null, stochDSeries = null;
 let isSyncingRange = false;
+let hasFittedCurrentView = false;
+let lastCandleTimes = [];
 
 let binanceWs = null;
 let lastCandle = null;
@@ -233,14 +180,7 @@ function updateLiveGauge(livePrice) {
   const dec = a.price_decimals ?? 2;
   const s1 = a.support_resistance?.supports?.[0]?.price;
   const r1 = a.support_resistance?.resistances?.[0]?.price;
-  const locked = getOrLockActivePlans(a.plans, a.current_price, a.sniper?.gate);
-  const plan = locked?.plans?.[state.selectedPlanKey] || a.plans?.[state.selectedPlanKey];
-  window.getActiveLockedPlan = () => {
-    const curA = state.data?.analysis;
-    if (!curA) return null;
-    const lr = getOrLockActivePlans(curA.plans, curA.current_price, curA.sniper?.gate);
-    return lr?.plans?.[state.selectedPlanKey] || curA.plans?.[state.selectedPlanKey];
-  };
+  const plan = getSharedOfficialSignal(a)?.plan;
   if (!s1 || !r1 || r1 <= s1) return;
 
   const pct = Math.max(0, Math.min(100, ((livePrice - s1) / (r1 - s1)) * 100));
@@ -277,7 +217,10 @@ function applyLivePriceToChartAndGauge(price, dec = 2) {
   if (srCur) srCur.textContent = `$${fmtPrice(p, dec)}`;
 
   updateLiveGauge(p);
-  updateLockedSignalProgress(p);
+  updateLiveSharedProgress(p);
+
+  // Preserve exact user viewport while updating live price & candle!
+  const savedRange = (chart && hasFittedCurrentView) ? chart.timeScale().getVisibleLogicalRange() : null;
 
   // Update the live current price line on the graph
   if (candleSeries && document.getElementById("chkTpSl")?.checked) {
@@ -295,7 +238,7 @@ function applyLivePriceToChartAndGauge(price, dec = 2) {
     });
   }
 
-  // Live-update the latest candlestick on the graph!
+  // Live-update the latest candlestick on the graph WITHOUT sliding the user's viewport!
   if (lastCandle && candleSeries) {
     lastCandle = {
       ...lastCandle,
@@ -304,6 +247,14 @@ function applyLivePriceToChartAndGauge(price, dec = 2) {
       close: p,
     };
     candleSeries.update(lastCandle);
+    if (savedRange && chart) {
+      isSyncingRange = true;
+      try { chart.timeScale().setVisibleLogicalRange(savedRange); } catch (_) {}
+      if (rsiChart) {
+        try { rsiChart.timeScale().setVisibleLogicalRange(savedRange); } catch (_) {}
+      }
+      isSyncingRange = false;
+    }
   }
 }
 
@@ -578,7 +529,13 @@ function makeSubChart(elId) {
       horzLines: { color: "rgba(30, 42, 64, 0.4)" },
     },
     rightPriceScale: { borderColor: "#1e2a40", minimumWidth: 66 },
-    timeScale: { borderColor: "#1e2a40", timeVisible: true, secondsVisible: false, visible: false },
+    timeScale: {
+      borderColor: "#1e2a40",
+      timeVisible: true,
+      secondsVisible: false,
+      visible: true,
+      shiftVisibleRangeOnNewBar: false,
+    },
     crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
   });
   const ro = new ResizeObserver(() => {
@@ -624,6 +581,7 @@ function initChart() {
       borderColor: "#1e2a40",
       timeVisible: true,
       secondsVisible: false,
+      shiftVisibleRangeOnNewBar: false,
     },
   });
 
@@ -636,37 +594,21 @@ function initChart() {
     wickDownColor: "#ef4444",
   });
 
-  ema20Series = chart.addLineSeries({ color: "#f5b942", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
-  ema50Series = chart.addLineSeries({ color: "#38bdf8", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
-  ema200Series = chart.addLineSeries({ color: "#a78bfa", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
-  vwapSeries = chart.addLineSeries({ color: "#22d3ee", lineWidth: 2, lineStyle: LightweightCharts.LineStyle.Dashed, priceLineVisible: false, lastValueVisible: true, title: "VWAP" });
-  supertrendSeries = chart.addLineSeries({ color: "#10b981", lineWidth: 2, priceLineVisible: false, lastValueVisible: false, title: "Supertrend" });
+  ema20Series = chart.addLineSeries({ color: "#f5b942", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false, visible: false });
+  ema50Series = chart.addLineSeries({ color: "#38bdf8", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false, visible: false });
+  ema200Series = chart.addLineSeries({ color: "#a78bfa", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false, visible: false });
+  vwapSeries = chart.addLineSeries({ color: "#22d3ee", lineWidth: 2, lineStyle: LightweightCharts.LineStyle.Dashed, priceLineVisible: false, lastValueVisible: true, title: "VWAP", visible: false });
+  supertrendSeries = chart.addLineSeries({ color: "#10b981", lineWidth: 2, priceLineVisible: false, lastValueVisible: false, title: "Supertrend", visible: false });
 
-  // Sub-Pane 1: RSI (14)
+  // Sub-Pane: RSI (14) only (MACD & Stoch RSI removed)
   rsiChart = makeSubChart("rsiChartContainer");
   rsiSeries = rsiChart.addLineSeries({ color: "#a78bfa", lineWidth: 2, priceLineVisible: false });
   rsiSeries.createPriceLine({ price: 70, color: "rgba(239, 68, 68, 0.55)", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, axisLabelVisible: true, title: "OB" });
   rsiSeries.createPriceLine({ price: 30, color: "rgba(16, 185, 129, 0.55)", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, axisLabelVisible: true, title: "OS" });
 
-  // Sub-Pane 2: MACD (12, 26, 9)
-  macdChart = makeSubChart("macdChartContainer");
-  macdHistSeries = macdChart.addHistogramSeries({ priceLineVisible: false });
-  macdLineSeries = macdChart.addLineSeries({ color: "#38bdf8", lineWidth: 1.5, priceLineVisible: false });
-  macdSigSeries = macdChart.addLineSeries({ color: "#f97316", lineWidth: 1.5, priceLineVisible: false });
-
-  // Sub-Pane 3: Stoch RSI (14, 14, 3, 3)
-  stochChart = makeSubChart("stochChartContainer");
-  stochChart.timeScale().applyOptions({ visible: true });
-  stochKSeries = stochChart.addLineSeries({ color: "#22d3ee", lineWidth: 1.8, priceLineVisible: false });
-  stochDSeries = stochChart.addLineSeries({ color: "#f5b942", lineWidth: 1.5, priceLineVisible: false });
-  stochKSeries.createPriceLine({ price: 80, color: "rgba(239, 68, 68, 0.5)", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, axisLabelVisible: true, title: "80" });
-  stochKSeries.createPriceLine({ price: 20, color: "rgba(16, 185, 129, 0.5)", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, axisLabelVisible: true, title: "20" });
-
-  // Sync zoom & scroll across all 4 panes!
-  syncTimeScales(chart, [rsiChart, macdChart, stochChart]);
-  syncTimeScales(rsiChart, [chart, macdChart, stochChart]);
-  syncTimeScales(macdChart, [chart, rsiChart, stochChart]);
-  syncTimeScales(stochChart, [chart, rsiChart, macdChart]);
+  // Sync zoom & scroll cleanly between Main Chart and RSI
+  syncTimeScales(chart, [rsiChart]);
+  syncTimeScales(rsiChart, [chart]);
 
   chart.subscribeCrosshairMove((param) => {
     const ohlcEl = document.getElementById("chartOhlc");
@@ -689,10 +631,6 @@ function clearPatternShapes() {
     try { chart.removeSeries(s); } catch (_) {}
   }
   patternShapeSeries = [];
-  if (projectedPathSeries) {
-    try { chart.removeSeries(projectedPathSeries); } catch (_) {}
-    projectedPathSeries = null;
-  }
 }
 
 function clearPriceLines() {
@@ -724,12 +662,11 @@ function renderChartOverlays() {
   const a = state.data.analysis;
 
   const showTpSl = document.getElementById("chkTpSl")?.checked ?? true;
-  const showSt = document.getElementById("chkSupertrend")?.checked ?? true;
-  const showEmas = document.getElementById("chkEmas").checked;
-  const showVwap = document.getElementById("chkVwap").checked;
-  const showPatterns = document.getElementById("chkPatterns").checked;
-  const showStructure = document.getElementById("chkStructure").checked;
-  const showPath = document.getElementById("chkPath")?.checked ?? false;
+  const showSt = document.getElementById("chkSupertrend")?.checked ?? false;
+  const showEmas = document.getElementById("chkEmas")?.checked ?? false;
+  const showVwap = document.getElementById("chkVwap")?.checked ?? false;
+  const showPatterns = document.getElementById("chkPatterns")?.checked ?? false;
+  const showStructure = document.getElementById("chkStructure")?.checked ?? false;
 
   ema20Series.applyOptions({ visible: showEmas });
   ema50Series.applyOptions({ visible: showEmas });
@@ -740,10 +677,9 @@ function renderChartOverlays() {
   clearPriceLines();
   clearPatternShapes();
 
-  // 1. Locked TP1 / TP2 / TP3 / SL / Entry & Current Live Price on the graph (NEVER drifts!)
+  // 1. Official Global Shared Signal TP1 / TP2 / TP3 / TP4 / SL / Entry & Live Price
   if (showTpSl) {
-    const lockedRec = getOrLockActivePlans(a.plans, a.current_price, a.sniper?.gate);
-    const src = state.customEval || lockedRec?.plans?.[state.selectedPlanKey] || a.plans?.[state.selectedPlanKey];
+    const src = state.customEval || getSharedOfficialSignal(a)?.plan;
     const liveP = lastCandle?.close || a.current_price;
     if (liveP) {
       livePriceLine = candleSeries.createPriceLine({
@@ -763,12 +699,13 @@ function renderChartOverlays() {
       addLine(src.tp1, "#22c55e", `${prefix}TP1`, LightweightCharts.LineStyle.Dashed, 2);
       addLine(src.tp2, "#10b981", `${prefix}TP2`, LightweightCharts.LineStyle.Dashed, 1);
       addLine(src.tp3, "#059669", `${prefix}TP3 >3R`, LightweightCharts.LineStyle.Solid, 2);
+      if (src.tp4) addLine(src.tp4, "#34d399", `${prefix}TP4`, LightweightCharts.LineStyle.Dotted, 1);
     }
   }
 
   const patData = a.patterns || {};
 
-  // 2. Draw Visual Chart Pattern Shapes (Head & Shoulders, Double Top/Bottom, Channels/Wedges)
+  // 2. Draw Visual Chart Pattern Shapes ONLY when user explicitly enables Patterns
   if (showPatterns && Array.isArray(patData.shapes)) {
     patData.shapes.forEach((shape) => {
       if (!shape.points || shape.points.length < 2) return;
@@ -800,28 +737,14 @@ function renderChartOverlays() {
     });
   }
 
-  // 3. Optional Projected Scenario Path
-  if (showPath && Array.isArray(patData.projected_path) && patData.projected_path.length >= 2) {
-    const side = a.plans?.primary?.side;
-    projectedPathSeries = chart.addLineSeries({
-      color: side === "BUY" ? "#22c55e" : "#f5b942",
-      lineWidth: 2,
-      lineStyle: LightweightCharts.LineStyle.LargeDashed,
-      priceLineVisible: false,
-      lastValueVisible: true,
-      title: side === "BUY" ? "Bull Path" : "Bear Path",
-    });
-    projectedPathSeries.setData(patData.projected_path);
-  }
-
-  // 4. Smart-Money Structure Markers (HH/LH/HL/LL, BOS, CHoCH, SWEEP)
+  // 3. Smart-Money Structure Markers ONLY when user explicitly enables BOS/CHoCH
   if (showStructure && Array.isArray(patData.markers)) {
     candleSeries.setMarkers(patData.markers);
   } else {
     candleSeries.setMarkers([]);
   }
 
-  // 5. Render Volume Profile (VPVR) Canvas Overlay
+  // 4. Render Volume Profile (VPVR) Canvas Overlay ONLY when user explicitly enables Vol Profile
   setTimeout(drawVolumeProfileCanvas, 40);
 }
 
@@ -860,17 +783,18 @@ function renderWatchlist() {
       if (e.target.classList.contains("remove-x")) {
         state.watchlist = state.watchlist.filter((c) => c !== sym);
         saveWatchlist();
-        if (state.asset === sym) state.asset = "GOLD";
+        if (state.asset === sym) {
+          state.asset = "GOLD";
+          hasFittedCurrentView = false;
+        }
         updateExchangeOptionsForAsset();
         renderWatchlist();
         fetchDashboard();
         return;
       }
       state.asset = sym;
-      // Auto-toggle VWAP checkbox when switching into Intraday Mode
-  const vwapChk = document.getElementById("chkVwap");
-  if (vwapChk) vwapChk.checked = (state.mode === "intraday");
-  state.customEval = null;
+      hasFittedCurrentView = false;
+      state.customEval = null;
       document.getElementById("customResult").classList.add("hidden");
       updateExchangeOptionsForAsset();
       renderWatchlist();
@@ -1119,44 +1043,42 @@ function renderSignalAndPlan(a) {
     }
   }
 
-  // Use LOCKED signal (only locks & counts against 7/day cap when A+ Sniper Confluence is ready!)
-  const lockedRec = getOrLockActivePlans(a.plans, a.current_price, a.sniper?.gate);
-  const plan = lockedRec?.plans?.[state.selectedPlanKey] || a.plans?.[state.selectedPlanKey];
+  // SINGLE Global Shared Signal (identical for EVERY user worldwide — NO alternate plan!)
+  const shared = getSharedOfficialSignal(a);
+  const plan = shared?.plan;
   if (!plan) return;
-  const prog = lockedRec?.progress || {};
+  const prog = shared?.progress || {};
 
-  // Update Signal Lock status bar
+  // Update Global Shared Signal status bar
   const lockBar = document.getElementById("signalLockBar");
   const lockPill = document.getElementById("signalLockPill");
   const lockTime = document.getElementById("signalLockTime");
   if (lockBar && lockPill && lockTime) {
     lockBar.classList.remove("completed", "stopped");
-    if (lockedRec.capped) {
-      lockBar.classList.add("stopped");
-      lockPill.innerHTML = "&#128721; DAILY CAP REACHED (7/7)";
-      lockTime.textContent = "Standby until 00:00 UTC";
-    } else if (lockedRec.standby) {
-      lockPill.innerHTML = "&#9203; STANDBY — WAITING FOR A+ CONFLUENCE";
-      lockTime.textContent = "Preview levels only · No signal fired";
-    } else if (prog.tp3Hit || prog.tp4Hit) {
+    const sigTag = `${shared.signal_id || "GLOBAL"} · ${shared.locked_at_utc || "SYNCED"}`;
+    if (prog.status === "COMPLETED" || prog.tp4Hit || prog.tp3Hit) {
       lockBar.classList.add("completed");
-      lockPill.innerHTML = "&#127942; LOCKED · TP3+ HIT SUCCESSFULLY";
-      lockTime.textContent = `Locked ${lockedRec.lockedAt} @ $${fmtPrice(lockedRec.lockedPrice, dec)}`;
-    } else if (prog.slHit) {
+      lockPill.innerHTML = "&#127942; GLOBAL SIGNAL · TP3/TP4 HIT SUCCESSFULLY";
+      lockTime.textContent = sigTag;
+    } else if (prog.status === "STOPPED" || prog.slHit) {
       lockBar.classList.add("stopped");
-      lockPill.innerHTML = "&#128721; LOCKED · SL HIT (Click New Signal)";
-      lockTime.textContent = `Locked ${lockedRec.lockedAt} @ $${fmtPrice(lockedRec.lockedPrice, dec)}`;
+      lockPill.innerHTML = "&#128721; GLOBAL SIGNAL · SL HIT (Awaiting Next Setup)";
+      lockTime.textContent = sigTag;
+    } else if (prog.status === "BE_CLOSED") {
+      lockBar.classList.add("completed");
+      lockPill.innerHTML = "&#128274; GLOBAL SIGNAL · TP1 BOOKED (BE CLOSED)";
+      lockTime.textContent = sigTag;
     } else if (prog.tp2Hit) {
       lockBar.classList.add("completed");
-      lockPill.innerHTML = "&#128274; LOCKED · TP2 HIT (Trail SL)";
-      lockTime.textContent = `Locked ${lockedRec.lockedAt} @ $${fmtPrice(lockedRec.lockedPrice, dec)}`;
+      lockPill.innerHTML = "&#127760; GLOBAL LOCKED · TP2 HIT (Trail SL)";
+      lockTime.textContent = sigTag;
     } else if (prog.tp1Hit) {
       lockBar.classList.add("completed");
-      lockPill.innerHTML = "&#128274; LOCKED · TP1 HIT (Move SL to BE)";
-      lockTime.textContent = `Locked ${lockedRec.lockedAt} @ $${fmtPrice(lockedRec.lockedPrice, dec)}`;
+      lockPill.innerHTML = "&#127760; GLOBAL LOCKED · TP1 HIT (Move SL to BE)";
+      lockTime.textContent = sigTag;
     } else {
-      lockPill.innerHTML = "&#128274; A+ SIGNAL LOCKED (TPs Fixed)";
-      lockTime.textContent = `Locked ${lockedRec.lockedAt} @ $${fmtPrice(lockedRec.lockedPrice, dec)}`;
+      lockPill.innerHTML = "&#127760; GLOBAL SHARED SIGNAL (Same For All Users)";
+      lockTime.textContent = sigTag;
     }
   }
 
@@ -1192,7 +1114,7 @@ function renderSignalAndPlan(a) {
   document.getElementById("planInvalidation").textContent = plan.invalidation;
 }
 
-function renderIndicatorSubPanes(a) {
+function renderIndicatorSubPanes(a, shouldFit = false) {
   const ci = a.chart_indicators || {};
   const ind = a.indicators || {};
   const dec = a.price_decimals ?? 2;
@@ -1204,42 +1126,16 @@ function renderIndicatorSubPanes(a) {
     pocEl.textContent = vp.poc ? `VPVR POC: $${fmtPrice(vp.poc, dec)} (VA: $${fmtPrice(vp.val, dec)}–$${fmtPrice(vp.vah, dec)})` : "POC: --";
   }
 
-  // 1. RSI
+  // RSI (14) only — preserve viewport unless first load / context change
   if (rsiSeries && Array.isArray(ci.rsi)) {
     rsiSeries.setData(ci.rsi);
-    rsiChart.timeScale().fitContent();
+    if (shouldFit && rsiChart) rsiChart.timeScale().fitContent();
   }
   const rsiEl = document.getElementById("rsiLiveVal");
   if (rsiEl) {
     const r = ind.rsi14;
     rsiEl.textContent = r !== null && r !== undefined ? `${r} (${r >= 70 ? "OVERBOUGHT" : r <= 30 ? "OVERSOLD" : "NEUTRAL"})` : "--";
     rsiEl.style.color = r >= 70 ? "#ef4444" : (r <= 30 ? "#10b981" : "#a78bfa");
-  }
-
-  // 2. MACD
-  const m = ci.macd || {};
-  if (macdHistSeries && Array.isArray(m.histogram)) macdHistSeries.setData(m.histogram);
-  if (macdLineSeries && Array.isArray(m.macd)) macdLineSeries.setData(m.macd);
-  if (macdSigSeries && Array.isArray(m.signal)) macdSigSeries.setData(m.signal);
-  if (macdChart) macdChart.timeScale().fitContent();
-  const macdEl = document.getElementById("macdLiveVal");
-  if (macdEl && ind.macd) {
-    macdEl.textContent = `MACD: ${ind.macd.macd ?? "--"} · Sig: ${ind.macd.signal ?? "--"} · Hist: ${ind.macd.histogram ?? "--"}`;
-    macdEl.style.color = (ind.macd.histogram ?? 0) >= 0 ? "#10b981" : "#ef4444";
-  }
-
-  // 3. Stoch RSI
-  const sr = ci.stoch_rsi || {};
-  if (stochKSeries && Array.isArray(sr.k)) stochKSeries.setData(sr.k);
-  if (stochDSeries && Array.isArray(sr.d)) stochDSeries.setData(sr.d);
-  if (stochChart) stochChart.timeScale().fitContent();
-  const stEl = document.getElementById("stochLiveVal");
-  if (stEl) {
-    const k = ind.stoch_rsi_k;
-    const d = ind.stoch_rsi_d;
-    const cross = (k !== null && d !== null) ? (k > d ? "BULL CROSS" : "BEAR CROSS") : "";
-    stEl.textContent = k !== null && k !== undefined ? `%K: ${k} · %D: ${d ?? "--"} ${cross}` : "--";
-    stEl.style.color = (k !== null && d !== null && k > d) ? "#10b981" : "#f5b942";
   }
 }
 
@@ -1255,9 +1151,8 @@ function renderIndicators(a) {
         ["Session VWAP", `$${fmtPrice(ind.vwap, dec)}`],
         ["VPVR POC", `$${fmtPrice(ind.vp_poc, dec)}`],
         ["EMA 9 / EMA 21", `$${fmtPrice(ind.ema9, dec)} / $${fmtPrice(ind.ema21, dec)}`],
-        ["Stoch RSI (%K / %D)", `${ind.stoch_rsi_k ?? "--"} / ${ind.stoch_rsi_d ?? "--"}`],
+        ["Supertrend", `${ind.supertrend_dir || "--"} ($${fmtPrice(ind.supertrend_level, dec)})`],
         ["RSI (14)", `${ind.rsi14 ?? "--"} (1H: ${ind.h1_rsi14 ?? "--"})`],
-        ["MACD Hist", `${ind.macd?.histogram ?? "--"}`],
         ["ATR (14)", `$${fmtPrice(ind.atr14, dec)} (1H: $${fmtPrice(ind.h1_atr14, dec)})`],
         ["1H EMA 20 / 50", `$${fmtPrice(ind.h1_ema20, dec)} / $${fmtPrice(ind.h1_ema50, dec)}`],
         ["BB Upper / Lower", `$${fmtPrice(ind.bollinger?.upper, dec)} / $${fmtPrice(ind.bollinger?.lower, dec)}`],
@@ -1267,11 +1162,10 @@ function renderIndicators(a) {
         ["EMA 20 (" + a.timeframe.toUpperCase() + ")", `$${fmtPrice(ind.ema20, dec)}`],
         ["EMA 50 (" + a.timeframe.toUpperCase() + ")", `$${fmtPrice(ind.ema50, dec)}`],
         ["VPVR POC", `$${fmtPrice(ind.vp_poc, dec)}`],
-        ["Stoch RSI (%K / %D)", `${ind.stoch_rsi_k ?? "--"} / ${ind.stoch_rsi_d ?? "--"}`],
+        ["Supertrend", `${ind.supertrend_dir || "--"} ($${fmtPrice(ind.supertrend_level, dec)})`],
         ["Daily EMA 20 / 50", `$${fmtPrice(ind.daily_ema20, dec)} / $${fmtPrice(ind.daily_ema50, dec)}`],
         ["RSI (14)", `${ind.rsi14 ?? "--"} (1D: ${ind.daily_rsi14 ?? "--"})`],
         ["ATR (14)", `$${fmtPrice(ind.atr14, dec)} (1D: $${fmtPrice(ind.daily_atr14, dec)})`],
-        ["MACD Hist", `${ind.macd?.histogram ?? "--"}`],
         ["BB Upper / Lower", `$${fmtPrice(ind.bollinger?.upper, dec)} / $${fmtPrice(ind.bollinger?.lower, dec)}`],
         ["Vol vs SMA20", `${ind.volume_ratio ?? "--"}x`],
       ];
@@ -1288,20 +1182,22 @@ function renderSniperPanel(a) {
   if (!sn) return;
   const dec = a.price_decimals ?? 2;
   const gate = sn.gate || {};
-  const quota = loadDailyQuota();
+  const shared = getSharedOfficialSignal(a);
+  const dailyCount = shared?.daily_count ?? 1;
+  const maxDaily = shared?.max_daily ?? 7;
 
   const qBadge = document.getElementById("dailyQuotaBadge");
   if (qBadge) {
-    qBadge.textContent = `TODAY: ${quota.count} / ${MAX_DAILY_SIGNALS} SIGNALS`;
-    qBadge.className = `tag mono ${quota.count >= MAX_DAILY_SIGNALS ? "tag-red" : "tag-gold"}`;
+    qBadge.textContent = `TODAY: ${dailyCount} / ${maxDaily} SIGNALS`;
+    qBadge.className = `tag mono ${dailyCount >= maxDaily ? "tag-red" : "tag-gold"}`;
   }
   const qMini = document.getElementById("signalQuotaMini");
-  if (qMini) qMini.textContent = `${quota.count}/${MAX_DAILY_SIGNALS}`;
+  if (qMini) qMini.textContent = `${dailyCount}/${maxDaily}`;
 
   const gBadge = document.getElementById("sniperGateBadge");
   if (gBadge) {
-    if (quota.count >= MAX_DAILY_SIGNALS) {
-      gBadge.textContent = "DAILY CAP 7/7 REACHED";
+    if (dailyCount >= maxDaily) {
+      gBadge.textContent = `DAILY CAP ${dailyCount}/${maxDaily} REACHED`;
       gBadge.className = "tag tag-red mono";
     } else {
       gBadge.textContent = `${gate.grade || "SCANNING"} (${gate.confluence_score ?? 0}%)`;
@@ -1310,8 +1206,8 @@ function renderSniperPanel(a) {
   }
   const adv = document.getElementById("sniperAdvice");
   if (adv) {
-    adv.textContent = quota.count >= MAX_DAILY_SIGNALS
-      ? "Max 7 signals/day reached — standing down to protect capital until 00:00 UTC."
+    adv.textContent = dailyCount >= maxDaily
+      ? "Max 7 global signals/day reached — standing down to protect capital until 00:00 UTC."
       : (gate.advice || "");
   }
 
@@ -1570,10 +1466,23 @@ async function fetchDashboard(force = false) {
       `${payload.query.asset} (${payload.query.exchange_symbol} · ${payload.query.exchange.toUpperCase()} ${payload.query.market.toUpperCase()} · ${payload.query.mode.toUpperCase()})`;
     document.getElementById("chartLivePrice").textContent = `$${fmtPrice(a.current_price, dec)}`;
 
-    // Populate chart
+    // Populate chart while HOLDING the user's exact viewport position & zoom!
     const cList = a.candles || [];
+    const shouldFit = !hasFittedCurrentView;
+    const prevRange = hasFittedCurrentView ? chart.timeScale().getVisibleLogicalRange() : null;
+    let barShift = 0;
+    if (prevRange && lastCandleTimes.length && cList.length) {
+      const oldFirstT = lastCandleTimes[0];
+      const newFirstT = cList[0].time;
+      if (newFirstT > oldFirstT) {
+        const idxInOld = lastCandleTimes.indexOf(newFirstT);
+        if (idxInOld > 0) barShift = idxInOld;
+      }
+    }
+
     candleSeries.setData(cList);
     lastCandle = cList.length ? { ...cList[cList.length - 1] } : null;
+    lastCandleTimes = cList.map((c) => c.time);
     ema20Series.setData(a.chart_emas?.ema20 || []);
     ema50Series.setData(a.chart_emas?.ema50 || []);
     ema200Series.setData(a.chart_emas?.ema200 || []);
@@ -1582,7 +1491,6 @@ async function fetchDashboard(force = false) {
       const stArr = a.chart_indicators?.supertrend || [];
       supertrendSeries.setData(stArr.map((pt) => ({ time: pt.time, value: pt.value, color: pt.color })));
     }
-    chart.timeScale().fitContent();
 
     renderIntradayStrip(a);
     renderKpis(payload);
@@ -1591,10 +1499,25 @@ async function fetchDashboard(force = false) {
     renderSupportResistance(a);
     renderProjectedHighs(a);
     renderSignalAndPlan(a);
-    renderIndicatorSubPanes(a);
+    renderIndicatorSubPanes(a, shouldFit);
     renderIndicators(a);
     renderNews(payload.news);
     renderChartOverlays();
+
+    if (shouldFit) {
+      chart.timeScale().fitContent();
+      if (rsiChart) rsiChart.timeScale().fitContent();
+      hasFittedCurrentView = true;
+    } else if (prevRange) {
+      const restored = { from: prevRange.from - barShift, to: prevRange.to - barShift };
+      isSyncingRange = true;
+      try { chart.timeScale().setVisibleLogicalRange(restored); } catch (_) {}
+      if (rsiChart) {
+        try { rsiChart.timeScale().setVisibleLogicalRange(restored); } catch (_) {}
+      }
+      isSyncingRange = false;
+    }
+
     updateLiveBanner(payload.macro?.spot_gold, payload.tickers, payload.updated_at?.split(" ")[1] ? `${payload.updated_at.split(" ")[1]} UTC` : null);
     updateLiveGauge(a.current_price);
     connectBinanceWebSocket();
@@ -1602,7 +1525,7 @@ async function fetchDashboard(force = false) {
     // Update calculator placeholder/value when switching mode cleanly
     const entryInp = document.getElementById("entryPriceInput");
     if (!entryInp.value || force) {
-      const p = a.plans?.primary;
+      const p = getSharedOfficialSignal(a)?.plan;
       if (p) entryInp.value = p.entry_mid;
     }
   } catch (err) {
@@ -1659,9 +1582,7 @@ function setTradingMode(newMode) {
   document.querySelectorAll("#tfToggle button").forEach((b) => {
     b.classList.toggle("active", b.dataset.value === targetTf);
   });
-  // Auto-toggle VWAP checkbox when switching into Intraday Mode
-  const vwapChk = document.getElementById("chkVwap");
-  if (vwapChk) vwapChk.checked = (state.mode === "intraday");
+  hasFittedCurrentView = false;
   state.customEval = null;
   document.getElementById("customResult").classList.add("hidden");
   document.getElementById("entryPriceInput").value = "";
@@ -1679,10 +1600,8 @@ function bindEvents() {
 
   document.getElementById("exchangeSelect").addEventListener("change", (e) => {
     state.exchange = e.target.value;
-    // Auto-toggle VWAP checkbox when switching into Intraday Mode
-  const vwapChk = document.getElementById("chkVwap");
-  if (vwapChk) vwapChk.checked = (state.mode === "intraday");
-  state.customEval = null;
+    hasFittedCurrentView = false;
+    state.customEval = null;
     document.getElementById("customResult").classList.add("hidden");
     fetchDashboard();
   });
@@ -1692,6 +1611,7 @@ function bindEvents() {
       document.querySelectorAll("#marketToggle button").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       state.market = btn.dataset.value;
+      hasFittedCurrentView = false;
       fetchDashboard();
     });
   });
@@ -1701,19 +1621,8 @@ function bindEvents() {
       document.querySelectorAll("#tfToggle button").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       state.timeframe = btn.dataset.value;
+      hasFittedCurrentView = false;
       fetchDashboard();
-    });
-  });
-
-  document.querySelectorAll("#planToggle button").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll("#planToggle button").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      state.selectedPlanKey = btn.dataset.plan;
-      if (state.data?.analysis) {
-        renderSignalAndPlan(state.data.analysis);
-        renderChartOverlays();
-      }
     });
   });
 
@@ -1736,10 +1645,18 @@ function bindEvents() {
 
   ["chkTpSl", "chkSupertrend", "chkVp", "chkPatterns", "chkStructure", "chkEmas", "chkVwap"].forEach((id) => {
     const el = document.getElementById(id);
-    if (el) el.addEventListener("change", renderChartOverlays);
+    if (el) {
+      el.addEventListener("change", () => {
+        saveChartOverlays();
+        renderChartOverlays();
+      });
+    }
   });
 
-  document.getElementById("unlockNewSignalBtn")?.addEventListener("click", forceUnlockAndRelock);
+  document.getElementById("resetChartViewBtn")?.addEventListener("click", () => {
+    if (chart) chart.timeScale().fitContent();
+    if (rsiChart) rsiChart.timeScale().fitContent();
+  });
 
   document.getElementById("copyOutlookBtn").addEventListener("click", async () => {
     const txt = state.data?.analysis?.outlook_report?.plain_text;
@@ -1762,16 +1679,12 @@ function bindEvents() {
   });
 
   document.getElementById("useSuggestedPriceBtn").addEventListener("click", () => {
-    const a = state.data?.analysis;
-    const locked = a ? getOrLockActivePlans(a.plans, a.current_price, a.sniper?.gate) : null;
-    const p = locked?.plans?.[state.selectedPlanKey] || a?.plans?.[state.selectedPlanKey];
+    const p = getSharedOfficialSignal(state.data?.analysis)?.plan;
     if (p) document.getElementById("entryPriceInput").value = p.entry_mid;
   });
 
   document.getElementById("loadPlanToCalcBtn").addEventListener("click", () => {
-    const a = state.data?.analysis;
-    const locked = a ? getOrLockActivePlans(a.plans, a.current_price, a.sniper?.gate) : null;
-    const p = locked?.plans?.[state.selectedPlanKey] || a?.plans?.[state.selectedPlanKey];
+    const p = getSharedOfficialSignal(state.data?.analysis)?.plan;
     if (!p) return;
     state.calcSide = p.side;
     document.querySelectorAll("#calcSideToggle button").forEach((b) => {
@@ -1795,10 +1708,8 @@ function bindEvents() {
     }
     inp.value = "";
     state.asset = sym;
-    // Auto-toggle VWAP checkbox when switching into Intraday Mode
-  const vwapChk = document.getElementById("chkVwap");
-  if (vwapChk) vwapChk.checked = (state.mode === "intraday");
-  state.customEval = null;
+    hasFittedCurrentView = false;
+    state.customEval = null;
     document.getElementById("customResult").classList.add("hidden");
     updateExchangeOptionsForAsset();
     renderWatchlist();
@@ -1807,6 +1718,7 @@ function bindEvents() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  applySavedOverlayCheckboxes();
   initChart();
   updateExchangeOptionsForAsset();
   renderWatchlist();
@@ -1815,6 +1727,6 @@ document.addEventListener("DOMContentLoaded", () => {
   fetchDashboard();
   // Live Spot Gold, Bybit & Active Feed poll every 2 seconds for real-time TradingView sync
   setInterval(pollLivePrice, 2000);
-  // Full technical, macro & news refresh every 60 seconds
+  // Full technical, macro & news refresh every 60 seconds (preserves user chart viewport)
   setInterval(() => fetchDashboard(false), 60000);
 });

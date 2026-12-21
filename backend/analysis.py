@@ -490,6 +490,228 @@ def run_validator_backtest(
     }
 
 
+def compute_deterministic_shared_signal(
+    symbol: str,
+    timeframe: str,
+    candles: List[Dict[str, Any]],
+    st_data: Dict[str, Any],
+    ema21_arr: List[Optional[float]],
+    vwap_arr: List[Optional[float]],
+    rsi_arr: List[Optional[float]],
+    is_intraday: bool,
+    current_price: float,
+    fallback_plan: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Deterministic Server-Side Shared Signal Engine:
+    Computes the EXACT SAME locked signal, Signal ID, Entry, SL, TP1-TP4, live hit status,
+    and today's UTC daily signal count (max 7/day) for EVERY USER worldwide simultaneously
+    using confirmed closed candles (candles[:-1]).
+    """
+    n = len(candles)
+    dirs = st_data.get("raw_dirs") or []
+    atrs = st_data.get("raw_atrs") or []
+    if n < 25 or len(dirs) != n:
+        return {
+            "signal_id": f"{symbol}:{timeframe}:init",
+            "locked_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M UTC"),
+            "locked_timestamp": candles[-1]["time"] if candles else 0,
+            "plan": fallback_plan,
+            "progress": {"tp1Hit": False, "tp2Hit": False, "tp3Hit": False, "tp4Hit": False, "slHit": False, "status": "ACTIVE"},
+            "daily_count": 1,
+            "max_daily": 7,
+            "shared_for_all_users": True,
+        }
+
+    # Scan today's UTC closed candles to deterministically identify official signals (max 7/day)
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    today_ymd = (now_utc.year, now_utc.month, now_utc.day)
+    closed_end = n - 1  # Exclude currently forming live candle so signal NEVER repaints!
+
+    signals_found: List[Dict[str, Any]] = []
+    today_count = 0
+    cooldown_until = 15
+
+    scan_start = max(15, closed_end - 80)
+    i = scan_start
+    while i < closed_end:
+        if i < cooldown_until:
+            i += 1
+            continue
+        atr_i = atrs[i]
+        e21 = ema21_arr[i]
+        vw = vwap_arr[i] if i < len(vwap_arr) else None
+        r_i = rsi_arr[i]
+        if not atr_i or not e21 or r_i is None:
+            i += 1
+            continue
+
+        c = candles[i]
+        is_bull_bar = c["close"] > c["open"]
+        is_bear_bar = c["close"] < c["open"]
+
+        # Strict High-Confluence Confirmed Closed-Candle Trigger:
+        # Supertrend aligned + VWAP/EMA21 aligned + directional confirmation candle + RSI filter
+        st_d = dirs[i]
+        st_flip_bull = (st_d == 1 and dirs[i - 1] == -1)
+        st_flip_bear = (st_d == -1 and dirs[i - 1] == 1)
+
+        bull_pb = (
+            st_d == 1
+            and is_bull_bar
+            and c["close"] > e21
+            and (vw is None or c["close"] >= vw * 0.999)
+            and c["low"] <= e21 * 1.0012
+            and 45 <= r_i <= 68
+        )
+        bear_pb = (
+            st_d == -1
+            and is_bear_bar
+            and c["close"] < e21
+            and (vw is None or c["close"] <= vw * 1.001)
+            and c["high"] >= e21 * 0.9988
+            and 32 <= r_i <= 55
+        )
+
+        side = None
+        if st_flip_bull or bull_pb:
+            side = "BUY"
+        elif st_flip_bear or bear_pb:
+            side = "SELL"
+
+        if not side:
+            i += 1
+            continue
+
+        dt_i = datetime.datetime.fromtimestamp(c["time"], datetime.timezone.utc)
+        is_today = (dt_i.year, dt_i.month, dt_i.day) == today_ymd
+        if is_today and today_count >= 7:
+            i += 1
+            continue
+
+        entry_mid = _r(c["close"], current_price)
+        risk = max(atr_i * (1.05 if is_intraday else 1.25), entry_mid * (0.00095 if is_intraday else 0.003))
+        band = risk * 0.18
+        if side == "BUY":
+            entry_zone = [_r(entry_mid - band, current_price), _r(entry_mid + band, current_price)]
+            sl = _r(entry_mid - risk, current_price)
+            tp1 = _r(entry_mid + risk * 1.5, current_price)
+            tp2 = _r(entry_mid + risk * 2.5, current_price)
+            tp3 = _r(entry_mid + risk * 3.5, current_price)
+            tp4 = _r(entry_mid + risk * 4.6, current_price)
+        else:
+            entry_zone = [_r(entry_mid - band, current_price), _r(entry_mid + band, current_price)]
+            sl = _r(entry_mid + risk, current_price)
+            tp1 = _r(entry_mid - risk * 1.5, current_price)
+            tp2 = _r(entry_mid - risk * 2.5, current_price)
+            tp3 = _r(entry_mid - risk * 3.5, current_price)
+            tp4 = _r(entry_mid - risk * 4.6, current_price)
+
+        # Replay all subsequent candles (including current live candle) to track exact TP/SL hit status!
+        prog = {"tp1Hit": False, "tp2Hit": False, "tp3Hit": False, "tp4Hit": False, "slHit": False, "status": "ACTIVE"}
+        done_idx = closed_end
+        for j in range(i + 1, n):
+            hi, lo = candles[j]["high"], candles[j]["low"]
+            if side == "BUY":
+                if not prog["tp1Hit"] and lo <= sl:
+                    prog["slHit"] = True
+                    prog["status"] = "STOPPED"
+                    done_idx = j
+                    break
+                if hi >= tp1:
+                    prog["tp1Hit"] = True
+                if hi >= tp2:
+                    prog["tp2Hit"] = True
+                if hi >= tp3:
+                    prog["tp3Hit"] = True
+                if hi >= tp4:
+                    prog["tp4Hit"] = True
+                    prog["status"] = "COMPLETED"
+                    done_idx = j
+                    break
+                if prog["tp1Hit"] and not prog["tp3Hit"] and lo <= entry_mid:
+                    # Breakeven stop hit after TP1
+                    prog["status"] = "BE_CLOSED"
+                    done_idx = j
+                    break
+            else:
+                if not prog["tp1Hit"] and hi >= sl:
+                    prog["slHit"] = True
+                    prog["status"] = "STOPPED"
+                    done_idx = j
+                    break
+                if lo <= tp1:
+                    prog["tp1Hit"] = True
+                if lo <= tp2:
+                    prog["tp2Hit"] = True
+                if lo <= tp3:
+                    prog["tp3Hit"] = True
+                if lo <= tp4:
+                    prog["tp4Hit"] = True
+                    prog["status"] = "COMPLETED"
+                    done_idx = j
+                    break
+                if prog["tp1Hit"] and not prog["tp3Hit"] and hi >= entry_mid:
+                    prog["status"] = "BE_CLOSED"
+                    done_idx = j
+                    break
+
+        if is_today:
+            today_count += 1
+
+        sig_id = f"{symbol}-{timeframe.upper()}-{dt_i.strftime('%m%d-%H%M')}"
+        signals_found.append({
+            "signal_id": sig_id,
+            "locked_at_utc": dt_i.strftime("%b %d · %H:%M UTC"),
+            "locked_timestamp": c["time"],
+            "locked_price": entry_mid,
+            "progress": prog,
+            "plan": {
+                "title": f"Official {timeframe.upper()} Sniper {side} (R:R 3.5:1)",
+                "side": side,
+                "strategy": "AUREUS GG-Pro Sniper (Shared Global Signal)",
+                "market_fit": f"Same Signal For All Users · Strict R:R > 3:1 · Move SL to BE at TP1",
+                "entry_zone": entry_zone,
+                "entry_mid": entry_mid,
+                "stop_loss": sl,
+                "tp1": tp1,
+                "tp2": tp2,
+                "tp3": tp3,
+                "tp4": tp4,
+                "rr_tp1": 1.5,
+                "rr_tp2": 2.5,
+                "rr_tp3": 3.5,
+                "rr_tp4": 4.6,
+                "main_rr": 3.5,
+                "invalidation": f"{timeframe.upper()} candle close {'below' if side == 'BUY' else 'above'} {sl} invalidates this signal.",
+                "trigger": f"Confirmed on closed {timeframe.upper()} candle ({dt_i.strftime('%H:%M UTC')}). Book 35% at TP1 & move SL to Breakeven.",
+            },
+        })
+        cooldown_until = done_idx + 2
+        i = done_idx + 2
+
+    # Prefer the currently ACTIVE signal; otherwise show the most recently completed official signal
+    active_sigs = [s for s in signals_found if s["progress"]["status"] == "ACTIVE"]
+    chosen = active_sigs[-1] if active_sigs else (signals_found[-1] if signals_found else None)
+
+    if chosen is None:
+        ref_t = candles[-2]["time"]
+        dt_ref = datetime.datetime.fromtimestamp(ref_t, datetime.timezone.utc)
+        chosen = {
+            "signal_id": f"{symbol}-{timeframe.upper()}-{dt_ref.strftime('%m%d-%H%M')}",
+            "locked_at_utc": dt_ref.strftime("%b %d · %H:%M UTC"),
+            "locked_timestamp": ref_t,
+            "locked_price": _r(candles[-2]["close"], current_price),
+            "progress": {"tp1Hit": False, "tp2Hit": False, "tp3Hit": False, "tp4Hit": False, "slHit": False, "status": "ACTIVE"},
+            "plan": fallback_plan,
+        }
+
+    chosen["daily_count"] = min(7, today_count if today_count > 0 else 1)
+    chosen["max_daily"] = 7
+    chosen["shared_for_all_users"] = True
+    return chosen
+
+
 def bollinger_calc(closes: List[float], period: int = 20, mult: float = 2.0) -> Dict[str, Optional[float]]:
     if len(closes) < period:
         return {"upper": None, "middle": None, "lower": None}
@@ -1374,13 +1596,13 @@ def analyze_market(
             pos1h = "above" if current_price > ema20_1h else "below"
             reasons.append(f"1H Intraday Anchor: Price trades {pos1h} 1H EMA20 ({_r(ema20_1h, current_price)}) & EMA50 ({_r(ema50_1h, current_price)}).")
         if rsi_val is not None:
-            reasons.append(f"Fast Momentum: {timeframe.upper()} RSI(14) at {rsi_val} (1H RSI: {rsi_1h}) · MACD Hist: {macd_val['histogram']}.")
+            reasons.append(f"Fast Momentum: {timeframe.upper()} RSI(14) at {rsi_val} (1H RSI: {rsi_1h}) · Supertrend: {'BULL' if st_data.get('direction') == 1 else 'BEAR'}.")
     else:
         if ema20_d and ema50_d:
             pos = "below" if current_price < ema20_d else "above"
             reasons.append(f"Daily Trend: Price ({_r(current_price, current_price)}) trades {pos} Daily EMA20 ({_r(ema20_d, current_price)}) & EMA50 ({_r(ema50_d, current_price)}).")
         if rsi_val is not None:
-            reasons.append(f"Momentum: {timeframe.upper()} RSI(14) at {rsi_val} (Daily RSI: {rsi_d}) with MACD histogram {macd_val['histogram']}.")
+            reasons.append(f"Momentum: {timeframe.upper()} RSI(14) at {rsi_val} (Daily RSI: {rsi_d}) · Supertrend: {'BULL' if st_data.get('direction') == 1 else 'BEAR'}.")
         if is_gold and macro.get("notes"):
             reasons.extend(macro["notes"][:2])
 
@@ -1391,12 +1613,27 @@ def analyze_market(
             f"{c['bearish']} bearish vs {c['bullish']} bullish headlines ({c['high_impact']} high-impact)."
         )
 
-    # Visual Chart Patterns (22+ Chart & Harmonic Patterns, BOS/CHoCH, Projection Path)
+    # Compute SINGLE Deterministic Shared Signal (identical for EVERY user globally at the same time!)
+    shared_signal = compute_deterministic_shared_signal(
+        symbol=symbol.upper(),
+        timeframe=timeframe,
+        candles=candles,
+        st_data=st_data,
+        ema21_arr=e21_arr,
+        vwap_arr=vwap_arr,
+        rsi_arr=rsi_arr,
+        is_intraday=is_intraday,
+        current_price=current_price,
+        fallback_plan=primary_plan,
+    )
+    official_plan = shared_signal["plan"]
+
+    # Visual Chart Patterns (22+ Chart & Harmonic Patterns, BOS/CHoCH)
     pattern_data = detect_chart_patterns_and_structure(
         candles=candles,
         current_price=current_price,
         bias=bias,
-        primary_plan=primary_plan,
+        primary_plan=official_plan,
         is_intraday=is_intraday,
     )
 
@@ -1504,9 +1741,9 @@ def analyze_market(
         "support_resistance": sr,
         "projected_highs": projected_highs,
         "plans": {
-            "primary": primary_plan,
-            "alternative": alt_plan,
+            "primary": official_plan,
         },
+        "shared_signal": shared_signal,
         "patterns": pattern_data,
         "validator": validator,
         "sniper": {

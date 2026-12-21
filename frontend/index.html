@@ -270,13 +270,14 @@
               <div class="chart-ohlc mono" id="chartOhlc">Hover over candles to inspect OHLCV</div>
             </div>
             <div class="chart-toggles">
-              <label class="toggle-chip"><input type="checkbox" id="chkTpSl" checked /> Locked TP/SL</label>
-              <label class="toggle-chip"><input type="checkbox" id="chkSupertrend" checked /> Supertrend</label>
-              <label class="toggle-chip"><input type="checkbox" id="chkVp" checked /> Vol Profile</label>
-              <label class="toggle-chip"><input type="checkbox" id="chkPatterns" checked /> Patterns</label>
-              <label class="toggle-chip"><input type="checkbox" id="chkStructure" checked /> BOS/CHoCH</label>
-              <label class="toggle-chip"><input type="checkbox" id="chkEmas" checked /> EMAs</label>
-              <label class="toggle-chip"><input type="checkbox" id="chkVwap" checked /> VWAP</label>
+              <label class="toggle-chip"><input type="checkbox" id="chkTpSl" checked /> TP/SL &amp; Live</label>
+              <label class="toggle-chip"><input type="checkbox" id="chkVwap" /> VWAP</label>
+              <label class="toggle-chip"><input type="checkbox" id="chkEmas" /> EMAs</label>
+              <label class="toggle-chip"><input type="checkbox" id="chkSupertrend" /> Supertrend</label>
+              <label class="toggle-chip"><input type="checkbox" id="chkVp" /> Vol Profile</label>
+              <label class="toggle-chip"><input type="checkbox" id="chkPatterns" /> Patterns</label>
+              <label class="toggle-chip"><input type="checkbox" id="chkStructure" /> BOS/CHoCH</label>
+              <button type="button" class="mini-btn" id="resetChartViewBtn" title="Fit chart back to latest candles">&#8982; Fit</button>
             </div>
           </div>
 
@@ -287,7 +288,7 @@
               <strong id="patternName">Detecting Chart Pattern &amp; Market Structure...</strong>
               <span class="vp-poc-pill mono" id="vpPocBadge">POC: --</span>
             </div>
-            <div class="pattern-proof-desc" id="patternSummary">Scanning 15m scalping structure, Volume Profile POC, Stoch RSI, MACD &amp; RSI...</div>
+            <div class="pattern-proof-desc" id="patternSummary">Scanning 15m scalping structure, Volume Profile POC, RSI &amp; MTF Demand/Supply...</div>
           </div>
 
           <!-- Main Candlestick Chart + Volume Profile (VPVR) Canvas Overlay -->
@@ -296,7 +297,7 @@
             <canvas id="vpCanvas" class="vp-canvas"></canvas>
           </div>
 
-          <!-- Synchronized Indicator Sub-Panes: RSI, MACD, Stoch RSI -->
+          <!-- Synchronized RSI (14) Sub-Pane (MACD & Stoch RSI removed for clean focus) -->
           <div class="subpane-stack">
             <div class="subpane-box" id="rsiPaneWrap">
               <div class="subpane-head">
@@ -305,24 +306,6 @@
                 <span class="subpane-hint">OB 70 &middot; OS 30</span>
               </div>
               <div id="rsiChartContainer" class="subpane-chart"></div>
-            </div>
-
-            <div class="subpane-box" id="macdPaneWrap">
-              <div class="subpane-head">
-                <span class="subpane-label">MACD (12, 26, 9)</span>
-                <span class="mono subpane-val" id="macdLiveVal">--</span>
-                <span class="subpane-hint">Blue: MACD &middot; Orange: Signal</span>
-              </div>
-              <div id="macdChartContainer" class="subpane-chart"></div>
-            </div>
-
-            <div class="subpane-box" id="stochPaneWrap">
-              <div class="subpane-head">
-                <span class="subpane-label">Stoch RSI (14, 14, 3, 3)</span>
-                <span class="mono subpane-val" id="stochLiveVal">--</span>
-                <span class="subpane-hint">Cyan: %K &middot; Amber: %D &middot; 80 / 20</span>
-              </div>
-              <div id="stochChartContainer" class="subpane-chart"></div>
             </div>
           </div>
         </section>
@@ -494,22 +477,15 @@
             <div class="validator-stats mono" id="validatorStats">--</div>
           </div>
 
-          <!-- Signal Lock Bar (Prevents TPs from Changing Mid-Trade + Enforces Max 7 Signals/Day!) -->
+          <!-- Shared Global Signal Lock Bar (Same Signal for Every User Globally — No Alternate!) -->
           <div class="signal-lock-bar" id="signalLockBar">
             <div class="lock-left">
-              <span class="lock-pill" id="signalLockPill">&#128274; SIGNAL LOCKED</span>
+              <span class="lock-pill" id="signalLockPill">&#127760; GLOBAL LOCKED SIGNAL</span>
               <span class="lock-meta mono" id="signalLockTime">--</span>
             </div>
             <div style="display:flex; gap:5px; align-items:center;">
               <span class="tag tag-gold mono" id="signalQuotaMini">0/7</span>
-              <button type="button" class="mini-btn" id="unlockNewSignalBtn" title="Unlock and check for next A+ Sniper signal">&#8635; New Signal</button>
             </div>
-          </div>
-
-          <!-- Plan Switcher (Primary vs Alternative) -->
-          <div class="segmented full" id="planToggle">
-            <button data-plan="primary" class="active">Locked Primary Plan (&gt;3R)</button>
-            <button data-plan="alternative">Alternative Plan (&gt;3R)</button>
           </div>
 
           <div class="plan-card" id="planCard">

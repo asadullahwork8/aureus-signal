@@ -168,6 +168,9 @@ async def fetch_yahoo_candles(
     }
 
 
+_SPOT_BASIS_CACHE: Dict[str, float] = {}
+
+
 async def fetch_spot_xau_candles(
     session: aiohttp.ClientSession,
     timeframe: str = "15m",
@@ -176,10 +179,13 @@ async def fetch_spot_xau_candles(
     """
     Build real-time Spot Gold (XAU/USD) candles aligned exactly to live Swissquote/TradingView
     XAU/USD price. Uses live COMEX Gold (GC=F) OHLCV candles when market is fresh (Mon-Fri),
-    falling back to 24/7 Binance PAXG/USDT candles on weekends, then rebasing OHLC seamlessly
-    by the live spot basis so the chart's live candle matches Spot XAU/USD to the cent.
+    falling back to 24/7 Binance PAXG/USDT candles on weekends.
+    Historical closed candles use a stable quantized basis offset so every user worldwide sees
+    100% identical closed bars and deterministic shared signals, while the live forming candle
+    tracks Spot XAU/USD to the exact cent.
     """
-    now_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    now_ts = int(now_dt.timestamp())
     gc_res, paxg_candles = await asyncio.gather(
         fetch_yahoo_candles(session, "GC=F", timeframe),
         fetch_binance_candles(session, "PAXGUSDT", timeframe, market="futures", limit=220),
@@ -196,15 +202,34 @@ async def fetch_spot_xau_candles(
     if live_spot is None:
         return base_candles
 
-    offset = float(live_spot) - float(base_candles[-1]["close"])
+    raw_offset = float(live_spot) - float(base_candles[-1]["close"])
+    basis_key = f"{'gc' if use_gc else 'paxg'}:{now_dt.strftime('%Y-%m-%d-%H')}"
+    if basis_key not in _SPOT_BASIS_CACHE:
+        # Quantize to nearest $1 so independent serverless instances compute the identical historical basis
+        _SPOT_BASIS_CACHE[basis_key] = float(round(raw_offset))
+        # Trim old hour keys
+        if len(_SPOT_BASIS_CACHE) > 8:
+            for k in list(_SPOT_BASIS_CACHE.keys())[:-4]:
+                _SPOT_BASIS_CACHE.pop(k, None)
+    hist_offset = _SPOT_BASIS_CACHE[basis_key]
+
     rebased: List[Dict[str, Any]] = []
-    for c in base_candles:
+    for idx, c in enumerate(base_candles):
+        o = round(c["open"] + hist_offset, 2)
+        h = round(c["high"] + hist_offset, 2)
+        l = round(c["low"] + hist_offset, 2)
+        cl = round(c["close"] + hist_offset, 2)
+        if idx == len(base_candles) - 1:
+            live_p = round(float(live_spot), 2)
+            cl = live_p
+            h = max(h, live_p)
+            l = min(l, live_p)
         rebased.append({
             "time": c["time"],
-            "open": round(c["open"] + offset, 2),
-            "high": round(c["high"] + offset, 2),
-            "low": round(c["low"] + offset, 2),
-            "close": round(c["close"] + offset, 2),
+            "open": o,
+            "high": h,
+            "low": l,
+            "close": cl,
             "volume": c["volume"],
         })
     return rebased
