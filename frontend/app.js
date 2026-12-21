@@ -18,6 +18,35 @@ const state = {
 window.state = state;
 
 const LOCKED_SIGNALS_KEY = "aureus_locked_signals_v1";
+const DAILY_QUOTA_KEY = "aureus_daily_quota_v1";
+const MAX_DAILY_SIGNALS = 7;
+
+function getUtcDateStr() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function loadDailyQuota() {
+  const today = getUtcDateStr();
+  try {
+    const raw = JSON.parse(localStorage.getItem(DAILY_QUOTA_KEY) || "null");
+    if (raw && raw.date === today && Array.isArray(raw.log)) return raw;
+  } catch (_) {}
+  return { date: today, count: 0, log: [] };
+}
+
+function incrementDailyQuota(symbol, side, entryMid) {
+  const q = loadDailyQuota();
+  if (q.count >= MAX_DAILY_SIGNALS) return q;
+  q.count += 1;
+  q.log.unshift({
+    time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+    symbol,
+    side,
+    entry: entryMid,
+  });
+  localStorage.setItem(DAILY_QUOTA_KEY, JSON.stringify(q));
+  return q;
+}
 
 function loadLockedSignals() {
   try {
@@ -35,25 +64,65 @@ function getSignalLockKey() {
   return `${state.asset}:${state.exchange}:${state.market}:${state.mode}:${state.timeframe}`;
 }
 
-function getOrLockActivePlans(freshPlans, currentPrice) {
+function getOrLockActivePlans(freshPlans, currentPrice, sniperGate = null) {
   const key = getSignalLockKey();
   const map = loadLockedSignals();
   let rec = map[key];
-  // Lock fresh signal if none exists yet (or if legacy record missing tp4/rr>3)
-  if (!rec || !rec.plans || !rec.plans.primary || (rec.plans.primary.rr_tp3 || 0) < 3.0) {
-    rec = {
-      lockedAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+  const quota = loadDailyQuota();
+
+  // If already locked today with valid >3R targets, NEVER change TPs mid-trade!
+  if (rec && rec.plans && rec.plans.primary && (rec.plans.primary.rr_tp3 || 0) >= 3.0) {
+    return rec;
+  }
+
+  // Respect hard Max 7 Signals / Day discipline!
+  const isSniperReady = sniperGate ? (sniperGate.status === "SIGNAL_READY") : true;
+  if (quota.count >= MAX_DAILY_SIGNALS) {
+    return {
+      lockedAt: "DAILY CAP REACHED (7/7)",
       lockedPrice: currentPrice,
       plans: JSON.parse(JSON.stringify(freshPlans)),
       progress: { tp1Hit: false, tp2Hit: false, tp3Hit: false, tp4Hit: false, slHit: false },
+      capped: true,
+      standby: true,
     };
-    map[key] = rec;
-    saveLockedSignals(map);
   }
+
+  // If Sniper Gate is in STANDBY (waiting for full confluence), show Watchlist Plan without burning daily quota!
+  if (!isSniperReady) {
+    return {
+      lockedAt: "STANDBY · AWAITING A+ CONFLUENCE",
+      lockedPrice: currentPrice,
+      plans: JSON.parse(JSON.stringify(freshPlans)),
+      progress: { tp1Hit: false, tp2Hit: false, tp3Hit: false, tp4Hit: false, slHit: false },
+      capped: false,
+      standby: true,
+    };
+  }
+
+  // A+ Sniper Signal Ready & under 7/day cap -> LOCK IT and record in today's quota!
+  rec = {
+    lockedAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+    lockedPrice: currentPrice,
+    plans: JSON.parse(JSON.stringify(freshPlans)),
+    progress: { tp1Hit: false, tp2Hit: false, tp3Hit: false, tp4Hit: false, slHit: false },
+    capped: false,
+    standby: false,
+  };
+  map[key] = rec;
+  saveLockedSignals(map);
+  incrementDailyQuota(state.asset, freshPlans.primary?.side || "SELL", freshPlans.primary?.entry_mid);
   return rec;
 }
 
 function forceUnlockAndRelock() {
+  const quota = loadDailyQuota();
+  if (quota.count >= MAX_DAILY_SIGNALS) {
+    if (window.AureusAlerts) {
+      alert("Daily Sniper Limit Reached (7 / 7 signals today). Protect your capital — quota resets at 00:00 UTC.");
+    }
+    return;
+  }
   const key = getSignalLockKey();
   const map = loadLockedSignals();
   delete map[key];
@@ -164,12 +233,12 @@ function updateLiveGauge(livePrice) {
   const dec = a.price_decimals ?? 2;
   const s1 = a.support_resistance?.supports?.[0]?.price;
   const r1 = a.support_resistance?.resistances?.[0]?.price;
-  const locked = getOrLockActivePlans(a.plans, a.current_price);
+  const locked = getOrLockActivePlans(a.plans, a.current_price, a.sniper?.gate);
   const plan = locked?.plans?.[state.selectedPlanKey] || a.plans?.[state.selectedPlanKey];
   window.getActiveLockedPlan = () => {
     const curA = state.data?.analysis;
     if (!curA) return null;
-    const lr = getOrLockActivePlans(curA.plans, curA.current_price);
+    const lr = getOrLockActivePlans(curA.plans, curA.current_price, curA.sniper?.gate);
     return lr?.plans?.[state.selectedPlanKey] || curA.plans?.[state.selectedPlanKey];
   };
   if (!s1 || !r1 || r1 <= s1) return;
@@ -673,7 +742,7 @@ function renderChartOverlays() {
 
   // 1. Locked TP1 / TP2 / TP3 / SL / Entry & Current Live Price on the graph (NEVER drifts!)
   if (showTpSl) {
-    const lockedRec = getOrLockActivePlans(a.plans, a.current_price);
+    const lockedRec = getOrLockActivePlans(a.plans, a.current_price, a.sniper?.gate);
     const src = state.customEval || lockedRec?.plans?.[state.selectedPlanKey] || a.plans?.[state.selectedPlanKey];
     const liveP = lastCandle?.close || a.current_price;
     if (liveP) {
@@ -1050,8 +1119,8 @@ function renderSignalAndPlan(a) {
     }
   }
 
-  // Use LOCKED signal so Entry, SL & TPs NEVER drift mid-trade!
-  const lockedRec = getOrLockActivePlans(a.plans, a.current_price);
+  // Use LOCKED signal (only locks & counts against 7/day cap when A+ Sniper Confluence is ready!)
+  const lockedRec = getOrLockActivePlans(a.plans, a.current_price, a.sniper?.gate);
   const plan = lockedRec?.plans?.[state.selectedPlanKey] || a.plans?.[state.selectedPlanKey];
   if (!plan) return;
   const prog = lockedRec?.progress || {};
@@ -1062,22 +1131,33 @@ function renderSignalAndPlan(a) {
   const lockTime = document.getElementById("signalLockTime");
   if (lockBar && lockPill && lockTime) {
     lockBar.classList.remove("completed", "stopped");
-    if (prog.tp3Hit || prog.tp4Hit) {
+    if (lockedRec.capped) {
+      lockBar.classList.add("stopped");
+      lockPill.innerHTML = "&#128721; DAILY CAP REACHED (7/7)";
+      lockTime.textContent = "Standby until 00:00 UTC";
+    } else if (lockedRec.standby) {
+      lockPill.innerHTML = "&#9203; STANDBY — WAITING FOR A+ CONFLUENCE";
+      lockTime.textContent = "Preview levels only · No signal fired";
+    } else if (prog.tp3Hit || prog.tp4Hit) {
       lockBar.classList.add("completed");
       lockPill.innerHTML = "&#127942; LOCKED · TP3+ HIT SUCCESSFULLY";
+      lockTime.textContent = `Locked ${lockedRec.lockedAt} @ $${fmtPrice(lockedRec.lockedPrice, dec)}`;
     } else if (prog.slHit) {
       lockBar.classList.add("stopped");
       lockPill.innerHTML = "&#128721; LOCKED · SL HIT (Click New Signal)";
+      lockTime.textContent = `Locked ${lockedRec.lockedAt} @ $${fmtPrice(lockedRec.lockedPrice, dec)}`;
     } else if (prog.tp2Hit) {
       lockBar.classList.add("completed");
       lockPill.innerHTML = "&#128274; LOCKED · TP2 HIT (Trail SL)";
+      lockTime.textContent = `Locked ${lockedRec.lockedAt} @ $${fmtPrice(lockedRec.lockedPrice, dec)}`;
     } else if (prog.tp1Hit) {
       lockBar.classList.add("completed");
       lockPill.innerHTML = "&#128274; LOCKED · TP1 HIT (Move SL to BE)";
+      lockTime.textContent = `Locked ${lockedRec.lockedAt} @ $${fmtPrice(lockedRec.lockedPrice, dec)}`;
     } else {
-      lockPill.innerHTML = "&#128274; SIGNAL LOCKED (TPs Fixed)";
+      lockPill.innerHTML = "&#128274; A+ SIGNAL LOCKED (TPs Fixed)";
+      lockTime.textContent = `Locked ${lockedRec.lockedAt} @ $${fmtPrice(lockedRec.lockedPrice, dec)}`;
     }
-    lockTime.textContent = `Locked ${lockedRec.lockedAt} @ $${fmtPrice(lockedRec.lockedPrice, dec)}`;
   }
 
   const badge = document.getElementById("planSideBadge");
@@ -1201,6 +1281,109 @@ function renderIndicators(a) {
       <span class="mono">${v}</span>
     </div>
   `).join("");
+}
+
+function renderSniperPanel(a) {
+  const sn = a.sniper;
+  if (!sn) return;
+  const dec = a.price_decimals ?? 2;
+  const gate = sn.gate || {};
+  const quota = loadDailyQuota();
+
+  const qBadge = document.getElementById("dailyQuotaBadge");
+  if (qBadge) {
+    qBadge.textContent = `TODAY: ${quota.count} / ${MAX_DAILY_SIGNALS} SIGNALS`;
+    qBadge.className = `tag mono ${quota.count >= MAX_DAILY_SIGNALS ? "tag-red" : "tag-gold"}`;
+  }
+  const qMini = document.getElementById("signalQuotaMini");
+  if (qMini) qMini.textContent = `${quota.count}/${MAX_DAILY_SIGNALS}`;
+
+  const gBadge = document.getElementById("sniperGateBadge");
+  if (gBadge) {
+    if (quota.count >= MAX_DAILY_SIGNALS) {
+      gBadge.textContent = "DAILY CAP 7/7 REACHED";
+      gBadge.className = "tag tag-red mono";
+    } else {
+      gBadge.textContent = `${gate.grade || "SCANNING"} (${gate.confluence_score ?? 0}%)`;
+      gBadge.className = `tag mono ${gate.status === "SIGNAL_READY" ? "tag-green" : "tag-gold"}`;
+    }
+  }
+  const adv = document.getElementById("sniperAdvice");
+  if (adv) {
+    adv.textContent = quota.count >= MAX_DAILY_SIGNALS
+      ? "Max 7 signals/day reached — standing down to protect capital until 00:00 UTC."
+      : (gate.advice || "");
+  }
+
+  // 6-Point Checklist
+  const checksEl = document.getElementById("sniperChecksGrid");
+  if (checksEl) {
+    checksEl.innerHTML = (gate.checks || []).map((c) => `
+      <div class="sniper-check ${c.passed ? "pass" : "wait"}">
+        <div class="sniper-check-top">
+          <span>${c.label}</span>
+          <span class="${c.passed ? "text-green" : "text-gold"}">${c.passed ? "✓ PASS" : "⏳ WAIT"}</span>
+        </div>
+        <div class="sniper-check-detail">${c.detail}</div>
+      </div>
+    `).join("");
+  }
+
+  // Detected Candlestick Patterns
+  const cpEl = document.getElementById("candlePatternsList");
+  const cList = sn.candlestick_patterns?.detected || [];
+  if (cpEl) {
+    cpEl.innerHTML = cList.length
+      ? cList.map((p) => `<span class="candle-chip ${p.direction}">${p.name} (${p.bars_ago === 0 ? "Now" : p.bars_ago + "b ago"})</span>`).join("")
+      : `<span class="candle-chip NEUTRAL">No reversal candle yet — waiting for Engulfing / Hammer / Pin Bar / Star</span>`;
+  }
+
+  // Breakout & Retest Status
+  const rtEl = document.getElementById("retestStatusBox");
+  const rt = sn.breakout_retest || {};
+  if (rtEl) {
+    rtEl.innerHTML = `
+      <div style="display:flex; align-items:center; gap:7px;">
+        <span class="tag ${rt.confirmed ? (rt.direction === "BULLISH" ? "tag-green" : "tag-red") : "tag-gold"}">${rt.status || "WAITING"}</span>
+        <strong>${rt.type || "Awaiting Breakout & Retest"}</strong>
+      </div>
+      <div class="mono" style="font-size:11px; color:var(--text-muted);">
+        ${rt.level ? `Retest Pivot Level: $${fmtPrice(rt.level, dec)}` : "Rule: Never chase breakouts — wait for trendline or S/R retest."}
+      </div>
+    `;
+  }
+
+  // Multi-Timeframe Demand & Supply Zones Matrix
+  const mtfEl = document.getElementById("mtfZonesGrid");
+  const mtf = sn.mtf_zones || {};
+  const list = [mtf.active, mtf.h1, mtf.d1].filter(Boolean);
+  if (mtfEl) {
+    mtfEl.innerHTML = list.map((z) => {
+      const zTag = z.price_in_zone === "IN_DEMAND" ? "tag-green" : (z.price_in_zone === "IN_SUPPLY" ? "tag-red" : "tag-gold");
+      const zLabel = z.price_in_zone === "IN_DEMAND" ? "AT DEMAND" : (z.price_in_zone === "IN_SUPPLY" ? "AT SUPPLY" : "MID RANGE");
+      const fvgCount = (z.fvgs || []).length;
+      return `
+        <div class="mtf-zone-card">
+          <div class="mtf-zone-head">
+            <span class="mono">${z.tf} ZONES</span>
+            <span class="tag ${zTag}">${zLabel}</span>
+          </div>
+          <div class="mtf-row">
+            <span class="text-red">Supply OB:</span>
+            <span class="mono">${z.supply ? `$${fmtPrice(z.supply.low, dec)}–$${fmtPrice(z.supply.high, dec)}` : "--"}</span>
+          </div>
+          <div class="mtf-row">
+            <span class="text-green">Demand OB:</span>
+            <span class="mono">${z.demand ? `$${fmtPrice(z.demand.low, dec)}–$${fmtPrice(z.demand.high, dec)}` : "--"}</span>
+          </div>
+          <div class="mtf-row" style="color:var(--text-muted);">
+            <span>FVG Imbalances:</span>
+            <span class="mono">${fvgCount} active</span>
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
 }
 
 function renderPatternAndOutlook(a) {
@@ -1403,6 +1586,7 @@ async function fetchDashboard(force = false) {
 
     renderIntradayStrip(a);
     renderKpis(payload);
+    renderSniperPanel(a);
     renderPatternAndOutlook(a);
     renderSupportResistance(a);
     renderProjectedHighs(a);
@@ -1579,14 +1763,14 @@ function bindEvents() {
 
   document.getElementById("useSuggestedPriceBtn").addEventListener("click", () => {
     const a = state.data?.analysis;
-    const locked = a ? getOrLockActivePlans(a.plans, a.current_price) : null;
+    const locked = a ? getOrLockActivePlans(a.plans, a.current_price, a.sniper?.gate) : null;
     const p = locked?.plans?.[state.selectedPlanKey] || a?.plans?.[state.selectedPlanKey];
     if (p) document.getElementById("entryPriceInput").value = p.entry_mid;
   });
 
   document.getElementById("loadPlanToCalcBtn").addEventListener("click", () => {
     const a = state.data?.analysis;
-    const locked = a ? getOrLockActivePlans(a.plans, a.current_price) : null;
+    const locked = a ? getOrLockActivePlans(a.plans, a.current_price, a.sniper?.gate) : null;
     const p = locked?.plans?.[state.selectedPlanKey] || a?.plans?.[state.selectedPlanKey];
     if (!p) return;
     state.calcSide = p.side;

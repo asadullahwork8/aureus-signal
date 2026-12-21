@@ -10,6 +10,13 @@ from typing import Any, Dict, List, Optional, Tuple
 from backend.patterns_outlook import (
     detect_chart_patterns_and_structure,
     build_market_outlook_report,
+    _extract_pivots,
+)
+from backend.sniper_engine import (
+    detect_candlestick_patterns,
+    detect_supply_demand_and_fvg,
+    detect_breakout_and_retest,
+    evaluate_sniper_confluence,
 )
 
 
@@ -1384,7 +1391,7 @@ def analyze_market(
             f"{c['bearish']} bearish vs {c['bullish']} bullish headlines ({c['high_impact']} high-impact)."
         )
 
-    # Visual Chart Patterns (Head & Shoulders, Double Top/Bottom, Wedges/Channels, BOS/CHoCH, Projection Path)
+    # Visual Chart Patterns (22+ Chart & Harmonic Patterns, BOS/CHoCH, Projection Path)
     pattern_data = detect_chart_patterns_and_structure(
         candles=candles,
         current_price=current_price,
@@ -1392,6 +1399,39 @@ def analyze_market(
         primary_plan=primary_plan,
         is_intraday=is_intraday,
     )
+
+    # Full 30+ Candlestick Patterns, Breakout & Retest, Multi-TF Demand/Supply/FVG & 6-Point A+ Sniper Gate
+    candle_pats = detect_candlestick_patterns(candles, lookback=10)
+    piv_recent = candles[-80:] if len(candles) > 80 else candles
+    piv_h, piv_l = _extract_pivots(piv_recent, window=3 if is_intraday else 4)
+    retest_info = detect_breakout_and_retest(piv_recent, piv_h, piv_l, atr_val)
+
+    mtf_zones = {
+        "active": detect_supply_demand_and_fvg(candles, timeframe.upper()),
+        "h1": detect_supply_demand_and_fvg(anchor_1h, "1H"),
+        "d1": detect_supply_demand_and_fvg(daily_candles, "1D"),
+    }
+
+    sniper_gate = evaluate_sniper_confluence(
+        bias=bias,
+        pattern_info=pattern_data.get("pattern", {}),
+        candle_pats=candle_pats,
+        retest_info=retest_info,
+        mtf_zones=mtf_zones,
+        supertrend_dir="BULL" if st_data.get("direction") == 1 else "BEAR",
+        main_rr=primary_plan.get("rr_tp3", 3.5),
+        validator_score=validator.get("score", 65),
+    )
+
+    # Merge top candlestick confirmation markers onto the chart cleanly
+    if candle_pats.get("markers"):
+        existing_times = {m["time"] for m in pattern_data.get("markers", [])}
+        merged = list(pattern_data.get("markers", []))
+        for cm in candle_pats["markers"]:
+            if cm["time"] not in existing_times:
+                merged.append(cm)
+        merged.sort(key=lambda m: m["time"])
+        pattern_data["markers"] = merged[-16:]
 
     # Template-style Dual-Scenario Market Outlook Report + Post-TP Lifecycle
     spot_gold_p = (macro.get("spot_gold") or {}).get("price") if is_gold else None
@@ -1469,6 +1509,12 @@ def analyze_market(
         },
         "patterns": pattern_data,
         "validator": validator,
+        "sniper": {
+            "gate": sniper_gate,
+            "candlestick_patterns": candle_pats,
+            "breakout_retest": retest_info,
+            "mtf_zones": mtf_zones,
+        },
         "outlook_report": outlook_report,
         "reasons": reasons,
         "candles": candles[-180:],

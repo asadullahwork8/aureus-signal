@@ -7,6 +7,7 @@ Projected Trajectory Arrow, Template-Style Market Outlook Report, and Post-TP Li
 import datetime
 import math
 from typing import Any, Dict, List, Optional, Tuple
+from backend.sniper_engine import detect_extended_chart_and_harmonic_patterns
 
 
 def _dec(p: float) -> int:
@@ -337,6 +338,14 @@ def detect_chart_patterns_and_structure(
                     {"time": recent[-1]["time"], "value": _r(neck["price"], current_price)},
                 ],
             })
+
+    # 4C-ext. Extended 22+ Chart & Harmonic Patterns (Triple Top/Bottom, Harmonics Bat/Gartley/Butterfly/Crab,
+    #         Bullish/Bearish Flags & Pennants, Ascending/Descending Triangles, Rectangles, Cup & Handle)
+    if pattern_info is None:
+        ext = detect_extended_chart_and_harmonic_patterns(recent, highs, lows, current_price, bias)
+        if ext:
+            pattern_info = ext["pattern"]
+            shapes.extend(ext["shapes"])
 
     # 4D. Trendline Channel / Triangle / Wedge (always draws clean structural trendlines!)
     if pattern_info is None and len(highs) >= 2 and len(lows) >= 2:

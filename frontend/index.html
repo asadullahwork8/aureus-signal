@@ -327,6 +327,41 @@
           </div>
         </section>
 
+        <!-- A+ SNIPER CONFLUENCE, 30+ CANDLESTICKS & MTF DEMAND/SUPPLY MATRIX -->
+        <section class="panel sniper-panel" id="sniperPanel">
+          <div class="panel-header">
+            <div>
+              <h2 class="panel-title">&#127919; A+ Sniper Confluence &amp; Multi-TF Demand/Supply</h2>
+              <div class="sniper-sub" id="sniperAdvice">Evaluating 22+ chart/harmonic patterns, 30+ candles, breakout/retest &amp; MTF zones...</div>
+            </div>
+            <div style="display:flex; gap:7px; align-items:center; flex-wrap:wrap;">
+              <span class="tag tag-gold mono" id="dailyQuotaBadge">TODAY: 0 / 7 SIGNALS</span>
+              <span class="tag tag-cyan mono" id="sniperGateBadge">SCANNING</span>
+            </div>
+          </div>
+
+          <!-- 6-Point Sniper Checklist Grid -->
+          <div class="sniper-checks-grid" id="sniperChecksGrid"></div>
+
+          <!-- Active Candlestick Patterns & Breakout/Retest Row -->
+          <div class="sniper-mid-grid">
+            <div class="sniper-subcard">
+              <div class="sr-subtitle text-gold">DETECTED CANDLESTICK CONFIRMATIONS (30+ LIBRARY)</div>
+              <div class="candle-chips" id="candlePatternsList"></div>
+            </div>
+            <div class="sniper-subcard">
+              <div class="sr-subtitle text-cyan">BREAKOUT &amp; RETEST / TRENDLINE STATUS</div>
+              <div id="retestStatusBox" class="retest-box">--</div>
+            </div>
+          </div>
+
+          <!-- Multi-Timeframe Demand & Supply Zones Matrix (Active TF + 1H + 1D) -->
+          <div>
+            <div class="sr-subtitle text-gold">MULTI-TIMEFRAME DEMAND &amp; SUPPLY ZONES (ORDER BLOCKS + FVG IMBALANCE)</div>
+            <div class="mtf-zones-grid" id="mtfZonesGrid"></div>
+          </div>
+        </section>
+
         <!-- TEMPLATE-STYLE MARKET OUTLOOK REPORT + POST-TP LIFECYCLE -->
         <section class="panel outlook-panel" id="outlookPanel">
           <div class="panel-header">
@@ -459,13 +494,16 @@
             <div class="validator-stats mono" id="validatorStats">--</div>
           </div>
 
-          <!-- Signal Lock Bar (Prevents TPs from Changing Mid-Trade!) -->
+          <!-- Signal Lock Bar (Prevents TPs from Changing Mid-Trade + Enforces Max 7 Signals/Day!) -->
           <div class="signal-lock-bar" id="signalLockBar">
             <div class="lock-left">
               <span class="lock-pill" id="signalLockPill">&#128274; SIGNAL LOCKED</span>
               <span class="lock-meta mono" id="signalLockTime">--</span>
             </div>
-            <button type="button" class="mini-btn" id="unlockNewSignalBtn" title="Unlock and generate a fresh signal from current candles">&#8635; New Signal</button>
+            <div style="display:flex; gap:5px; align-items:center;">
+              <span class="tag tag-gold mono" id="signalQuotaMini">0/7</span>
+              <button type="button" class="mini-btn" id="unlockNewSignalBtn" title="Unlock and check for next A+ Sniper signal">&#8635; New Signal</button>
+            </div>
           </div>
 
           <!-- Plan Switcher (Primary vs Alternative) -->

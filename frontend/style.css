@@ -927,6 +927,127 @@ select:focus, input:focus {
   color: #cbd5e1;
 }
 
+/* A+ SNIPER CONFLUENCE & MTF DEMAND/SUPPLY PANEL */
+.sniper-panel {
+  border-color: rgba(34, 211, 238, 0.35);
+}
+
+.sniper-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.sniper-checks-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.sniper-check {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sniper-check.pass {
+  border-color: rgba(16, 185, 129, 0.45);
+  background: linear-gradient(180deg, rgba(16, 185, 129, 0.09) 0%, var(--bg-card) 100%);
+}
+
+.sniper-check.wait {
+  border-color: rgba(245, 185, 66, 0.28);
+}
+
+.sniper-check-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.sniper-check-detail {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.sniper-mid-grid {
+  display: grid;
+  grid-template-columns: 1.25fr 1fr;
+  gap: 10px;
+}
+
+.sniper-subcard {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 9px 11px;
+}
+
+.candle-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.candle-chip {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 5px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+}
+
+.candle-chip.BULLISH { border-color: rgba(16, 185, 129, 0.5); color: #34d399; background: var(--green-dim); }
+.candle-chip.BEARISH { border-color: rgba(239, 68, 68, 0.5); color: #f87171; background: var(--red-dim); }
+.candle-chip.NEUTRAL { border-color: rgba(245, 185, 66, 0.45); color: var(--gold); background: var(--gold-dim); }
+
+.retest-box {
+  font-size: 12px;
+  color: #dce6f5;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.mtf-zones-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.mtf-zone-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11.5px;
+}
+
+.mtf-zone-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-weight: 700;
+}
+
+.mtf-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+}
+
 /* MARKET OUTLOOK REPORT PANEL */
 .outlook-panel {
   border-color: rgba(245, 185, 66, 0.32);
@@ -1981,7 +2102,7 @@ select:focus, input:focus {
   .live-feeds-compare { grid-template-columns: 1fr; }
   .intraday-levels-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .dual-grid, .scenarios-grid, .outlook-zones-grid, .post-tp-steps, .ff-events-grid { grid-template-columns: 1fr; }
+  .dual-grid, .scenarios-grid, .outlook-zones-grid, .post-tp-steps, .ff-events-grid, .sniper-checks-grid, .sniper-mid-grid, .mtf-zones-grid { grid-template-columns: 1fr; }
   .ptp-step.full-span { grid-column: span 1; }
   .chart-box { height: 330px; }
 }
