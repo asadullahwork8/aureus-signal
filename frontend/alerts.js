@@ -536,10 +536,10 @@ function initAlertCenter() {
     }
   });
 
-  // One-click "Track Suggested Plan TPs" button
+  // One-click "Track Suggested Plan TPs" button (always uses LOCKED signal!)
   document.getElementById("trackPlanAlertsBtn")?.addEventListener("click", () => {
     const a = window.state?.data?.analysis;
-    const plan = a?.plans?.[window.state?.selectedPlanKey || "primary"];
+    const plan = (window.getActiveLockedPlan && window.getActiveLockedPlan()) || a?.plans?.[window.state?.selectedPlanKey || "primary"];
     if (!a || !plan) return;
     addTpAlert({
       symbol: window.state.asset,

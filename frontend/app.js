@@ -17,12 +17,86 @@ const state = {
 };
 window.state = state;
 
+const LOCKED_SIGNALS_KEY = "aureus_locked_signals_v1";
+
+function loadLockedSignals() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(LOCKED_SIGNALS_KEY) || "{}");
+    if (raw && typeof raw === "object") return raw;
+  } catch (_) {}
+  return {};
+}
+
+function saveLockedSignals(map) {
+  localStorage.setItem(LOCKED_SIGNALS_KEY, JSON.stringify(map));
+}
+
+function getSignalLockKey() {
+  return `${state.asset}:${state.exchange}:${state.market}:${state.mode}:${state.timeframe}`;
+}
+
+function getOrLockActivePlans(freshPlans, currentPrice) {
+  const key = getSignalLockKey();
+  const map = loadLockedSignals();
+  let rec = map[key];
+  // Lock fresh signal if none exists yet (or if legacy record missing tp4/rr>3)
+  if (!rec || !rec.plans || !rec.plans.primary || (rec.plans.primary.rr_tp3 || 0) < 3.0) {
+    rec = {
+      lockedAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+      lockedPrice: currentPrice,
+      plans: JSON.parse(JSON.stringify(freshPlans)),
+      progress: { tp1Hit: false, tp2Hit: false, tp3Hit: false, tp4Hit: false, slHit: false },
+    };
+    map[key] = rec;
+    saveLockedSignals(map);
+  }
+  return rec;
+}
+
+function forceUnlockAndRelock() {
+  const key = getSignalLockKey();
+  const map = loadLockedSignals();
+  delete map[key];
+  saveLockedSignals(map);
+  fetchDashboard(true);
+}
+
+function updateLockedSignalProgress(livePrice) {
+  if (!livePrice || !state.data?.analysis) return;
+  const key = getSignalLockKey();
+  const map = loadLockedSignals();
+  const rec = map[key];
+  if (!rec || !rec.plans) return;
+  const plan = rec.plans[state.selectedPlanKey];
+  if (!plan) return;
+  const p = Number(livePrice);
+  const isBuy = plan.side === "BUY";
+  const prog = rec.progress || { tp1Hit: false, tp2Hit: false, tp3Hit: false, tp4Hit: false, slHit: false };
+  let changed = false;
+
+  if (!prog.slHit && !prog.tp3Hit) {
+    if (!prog.tp1Hit && (isBuy ? p >= plan.tp1 : p <= plan.tp1)) { prog.tp1Hit = true; changed = true; }
+    if (!prog.tp2Hit && (isBuy ? p >= plan.tp2 : p <= plan.tp2)) { prog.tp2Hit = true; changed = true; }
+    if (!prog.tp3Hit && (isBuy ? p >= plan.tp3 : p <= plan.tp3)) { prog.tp3Hit = true; changed = true; }
+    if (plan.tp4 && !prog.tp4Hit && (isBuy ? p >= plan.tp4 : p <= plan.tp4)) { prog.tp4Hit = true; changed = true; }
+    if (!prog.tp1Hit && (isBuy ? p <= plan.stop_loss : p >= plan.stop_loss)) { prog.slHit = true; changed = true; }
+  }
+
+  if (changed) {
+    rec.progress = prog;
+    map[key] = rec;
+    saveLockedSignals(map);
+    renderSignalAndPlan(state.data.analysis);
+  }
+}
+
 let chart = null;
 let candleSeries = null;
 let ema20Series = null;
 let ema50Series = null;
 let ema200Series = null;
 let vwapSeries = null;
+let supertrendSeries = null;
 let patternShapeSeries = [];
 let projectedPathSeries = null;
 let activePriceLines = [];
@@ -90,7 +164,14 @@ function updateLiveGauge(livePrice) {
   const dec = a.price_decimals ?? 2;
   const s1 = a.support_resistance?.supports?.[0]?.price;
   const r1 = a.support_resistance?.resistances?.[0]?.price;
-  const plan = a.plans?.[state.selectedPlanKey];
+  const locked = getOrLockActivePlans(a.plans, a.current_price);
+  const plan = locked?.plans?.[state.selectedPlanKey] || a.plans?.[state.selectedPlanKey];
+  window.getActiveLockedPlan = () => {
+    const curA = state.data?.analysis;
+    if (!curA) return null;
+    const lr = getOrLockActivePlans(curA.plans, curA.current_price);
+    return lr?.plans?.[state.selectedPlanKey] || curA.plans?.[state.selectedPlanKey];
+  };
   if (!s1 || !r1 || r1 <= s1) return;
 
   const pct = Math.max(0, Math.min(100, ((livePrice - s1) / (r1 - s1)) * 100));
@@ -127,6 +208,7 @@ function applyLivePriceToChartAndGauge(price, dec = 2) {
   if (srCur) srCur.textContent = `$${fmtPrice(p, dec)}`;
 
   updateLiveGauge(p);
+  updateLockedSignalProgress(p);
 
   // Update the live current price line on the graph
   if (candleSeries && document.getElementById("chkTpSl")?.checked) {
@@ -489,6 +571,7 @@ function initChart() {
   ema50Series = chart.addLineSeries({ color: "#38bdf8", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
   ema200Series = chart.addLineSeries({ color: "#a78bfa", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
   vwapSeries = chart.addLineSeries({ color: "#22d3ee", lineWidth: 2, lineStyle: LightweightCharts.LineStyle.Dashed, priceLineVisible: false, lastValueVisible: true, title: "VWAP" });
+  supertrendSeries = chart.addLineSeries({ color: "#10b981", lineWidth: 2, priceLineVisible: false, lastValueVisible: false, title: "Supertrend" });
 
   // Sub-Pane 1: RSI (14)
   rsiChart = makeSubChart("rsiChartContainer");
@@ -572,23 +655,26 @@ function renderChartOverlays() {
   const a = state.data.analysis;
 
   const showTpSl = document.getElementById("chkTpSl")?.checked ?? true;
+  const showSt = document.getElementById("chkSupertrend")?.checked ?? true;
   const showEmas = document.getElementById("chkEmas").checked;
   const showVwap = document.getElementById("chkVwap").checked;
   const showPatterns = document.getElementById("chkPatterns").checked;
   const showStructure = document.getElementById("chkStructure").checked;
-  const showPath = document.getElementById("chkPath").checked;
+  const showPath = document.getElementById("chkPath")?.checked ?? false;
 
   ema20Series.applyOptions({ visible: showEmas });
   ema50Series.applyOptions({ visible: showEmas });
   ema200Series.applyOptions({ visible: showEmas });
   if (vwapSeries) vwapSeries.applyOptions({ visible: showVwap });
+  if (supertrendSeries) supertrendSeries.applyOptions({ visible: showSt });
 
   clearPriceLines();
   clearPatternShapes();
 
-  // 1. Clean TP1 / TP2 / TP3 Slots, SL, Entry & Current Live Price on the graph!
+  // 1. Locked TP1 / TP2 / TP3 / SL / Entry & Current Live Price on the graph (NEVER drifts!)
   if (showTpSl) {
-    const src = state.customEval || a.plans?.[state.selectedPlanKey];
+    const lockedRec = getOrLockActivePlans(a.plans, a.current_price);
+    const src = state.customEval || lockedRec?.plans?.[state.selectedPlanKey] || a.plans?.[state.selectedPlanKey];
     const liveP = lastCandle?.close || a.current_price;
     if (liveP) {
       livePriceLine = candleSeries.createPriceLine({
@@ -607,7 +693,7 @@ function renderChartOverlays() {
       addLine(src.stop_loss, "#ef4444", `${prefix}SL`, LightweightCharts.LineStyle.Solid, 2);
       addLine(src.tp1, "#22c55e", `${prefix}TP1`, LightweightCharts.LineStyle.Dashed, 2);
       addLine(src.tp2, "#10b981", `${prefix}TP2`, LightweightCharts.LineStyle.Dashed, 1);
-      addLine(src.tp3, "#059669", `${prefix}TP3`, LightweightCharts.LineStyle.Dotted, 1);
+      addLine(src.tp3, "#059669", `${prefix}TP3 >3R`, LightweightCharts.LineStyle.Solid, 2);
     }
   }
 
@@ -948,22 +1034,80 @@ function renderSignalAndPlan(a) {
     `;
   }).join("");
 
-  const plan = a.plans?.[state.selectedPlanKey];
+  // Render GG-Pro Validator (Live Backtest Card)
+  const val = a.validator;
+  if (val) {
+    const vScore = document.getElementById("validatorScore");
+    if (vScore) {
+      vScore.textContent = `SCORE ${val.score}/100`;
+      vScore.className = `tag mono ${val.score >= 75 ? "tag-green" : (val.score >= 60 ? "tag-cyan" : "tag-gold")}`;
+    }
+    const vVerdict = document.getElementById("validatorVerdict");
+    if (vVerdict) vVerdict.textContent = val.verdict;
+    const vStats = document.getElementById("validatorStats");
+    if (vStats) {
+      vStats.textContent = `Backtested ${val.trades_tested} trades · TP1 Hit Rate: ${val.tp1_hit_rate_pct}% · Full >3R: ${val.full_rr_win_rate_pct}% · PF: ${val.profit_factor} · Net: ${val.net_r >= 0 ? "+" : ""}${val.net_r}R`;
+    }
+  }
+
+  // Use LOCKED signal so Entry, SL & TPs NEVER drift mid-trade!
+  const lockedRec = getOrLockActivePlans(a.plans, a.current_price);
+  const plan = lockedRec?.plans?.[state.selectedPlanKey] || a.plans?.[state.selectedPlanKey];
   if (!plan) return;
+  const prog = lockedRec?.progress || {};
+
+  // Update Signal Lock status bar
+  const lockBar = document.getElementById("signalLockBar");
+  const lockPill = document.getElementById("signalLockPill");
+  const lockTime = document.getElementById("signalLockTime");
+  if (lockBar && lockPill && lockTime) {
+    lockBar.classList.remove("completed", "stopped");
+    if (prog.tp3Hit || prog.tp4Hit) {
+      lockBar.classList.add("completed");
+      lockPill.innerHTML = "&#127942; LOCKED · TP3+ HIT SUCCESSFULLY";
+    } else if (prog.slHit) {
+      lockBar.classList.add("stopped");
+      lockPill.innerHTML = "&#128721; LOCKED · SL HIT (Click New Signal)";
+    } else if (prog.tp2Hit) {
+      lockBar.classList.add("completed");
+      lockPill.innerHTML = "&#128274; LOCKED · TP2 HIT (Trail SL)";
+    } else if (prog.tp1Hit) {
+      lockBar.classList.add("completed");
+      lockPill.innerHTML = "&#128274; LOCKED · TP1 HIT (Move SL to BE)";
+    } else {
+      lockPill.innerHTML = "&#128274; SIGNAL LOCKED (TPs Fixed)";
+    }
+    lockTime.textContent = `Locked ${lockedRec.lockedAt} @ $${fmtPrice(lockedRec.lockedPrice, dec)}`;
+  }
+
   const badge = document.getElementById("planSideBadge");
   badge.textContent = plan.side;
   badge.className = `plan-side-badge ${plan.side}`;
   document.getElementById("planName").textContent = plan.title;
+  const rrBadge = document.getElementById("planRrBadge");
+  if (rrBadge) rrBadge.textContent = `R:R ${plan.rr_tp3}:1 ✓`;
   document.getElementById("planFit").textContent = plan.market_fit;
 
   document.getElementById("planEntry").textContent = `$${fmtPrice(plan.entry_zone[0], dec)} – $${fmtPrice(plan.entry_zone[1], dec)}`;
   document.getElementById("planSl").textContent = `$${fmtPrice(plan.stop_loss, dec)}`;
-  document.getElementById("planTp1").textContent = `$${fmtPrice(plan.tp1, dec)}`;
-  document.getElementById("planTp2").textContent = `$${fmtPrice(plan.tp2, dec)}`;
-  document.getElementById("planTp3").textContent = `$${fmtPrice(plan.tp3, dec)}`;
-  document.getElementById("planRr1").textContent = `${plan.rr_tp1}:1 R:R`;
-  document.getElementById("planRr2").textContent = `${plan.rr_tp2}:1 R:R`;
-  document.getElementById("planRr3").textContent = `${plan.rr_tp3}:1 R:R`;
+  document.getElementById("planTp1").textContent = `$${fmtPrice(plan.tp1, dec)}${prog.tp1Hit ? " ✓" : ""}`;
+  document.getElementById("planTp2").textContent = `$${fmtPrice(plan.tp2, dec)}${prog.tp2Hit ? " ✓" : ""}`;
+  document.getElementById("planTp3").textContent = `$${fmtPrice(plan.tp3, dec)}${prog.tp3Hit ? " ✓" : ""}`;
+  const tp4El = document.getElementById("planTp4");
+  if (tp4El) tp4El.textContent = plan.tp4 ? `$${fmtPrice(plan.tp4, dec)}${prog.tp4Hit ? " ✓" : ""}` : "--";
+
+  document.getElementById("planRr1").textContent = `${plan.rr_tp1}:1`;
+  document.getElementById("planRr2").textContent = `${plan.rr_tp2}:1`;
+  document.getElementById("planRr3").textContent = `${plan.rr_tp3}:1 ✓`;
+  const rr4El = document.getElementById("planRr4");
+  if (rr4El) rr4El.textContent = plan.rr_tp4 ? `${plan.rr_tp4}:1` : "";
+
+  document.getElementById("boxPlanTp1")?.classList.toggle("hit-done", !!prog.tp1Hit);
+  document.getElementById("boxPlanTp2")?.classList.toggle("hit-done", !!prog.tp2Hit);
+  document.getElementById("boxPlanTp3")?.classList.toggle("hit-done", !!prog.tp3Hit);
+  document.getElementById("boxPlanTp4")?.classList.toggle("hit-done", !!prog.tp4Hit);
+  document.getElementById("boxPlanSl")?.classList.toggle("sl-hit-done", !!prog.slHit);
+
   document.getElementById("planTrigger").textContent = plan.trigger;
   document.getElementById("planInvalidation").textContent = plan.invalidation;
 }
@@ -1251,6 +1395,10 @@ async function fetchDashboard(force = false) {
     ema50Series.setData(a.chart_emas?.ema50 || []);
     ema200Series.setData(a.chart_emas?.ema200 || []);
     if (vwapSeries) vwapSeries.setData(a.chart_emas?.vwap || []);
+    if (supertrendSeries) {
+      const stArr = a.chart_indicators?.supertrend || [];
+      supertrendSeries.setData(stArr.map((pt) => ({ time: pt.time, value: pt.value, color: pt.color })));
+    }
     chart.timeScale().fitContent();
 
     renderIntradayStrip(a);
@@ -1402,10 +1550,12 @@ function bindEvents() {
     });
   });
 
-  ["chkTpSl", "chkVp", "chkPatterns", "chkStructure", "chkPath", "chkEmas", "chkVwap"].forEach((id) => {
+  ["chkTpSl", "chkSupertrend", "chkVp", "chkPatterns", "chkStructure", "chkEmas", "chkVwap"].forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.addEventListener("change", renderChartOverlays);
   });
+
+  document.getElementById("unlockNewSignalBtn")?.addEventListener("click", forceUnlockAndRelock);
 
   document.getElementById("copyOutlookBtn").addEventListener("click", async () => {
     const txt = state.data?.analysis?.outlook_report?.plain_text;
@@ -1428,12 +1578,16 @@ function bindEvents() {
   });
 
   document.getElementById("useSuggestedPriceBtn").addEventListener("click", () => {
-    const p = state.data?.analysis?.plans?.[state.selectedPlanKey];
+    const a = state.data?.analysis;
+    const locked = a ? getOrLockActivePlans(a.plans, a.current_price) : null;
+    const p = locked?.plans?.[state.selectedPlanKey] || a?.plans?.[state.selectedPlanKey];
     if (p) document.getElementById("entryPriceInput").value = p.entry_mid;
   });
 
   document.getElementById("loadPlanToCalcBtn").addEventListener("click", () => {
-    const p = state.data?.analysis?.plans?.[state.selectedPlanKey];
+    const a = state.data?.analysis;
+    const locked = a ? getOrLockActivePlans(a.plans, a.current_price) : null;
+    const p = locked?.plans?.[state.selectedPlanKey] || a?.plans?.[state.selectedPlanKey];
     if (!p) return;
     state.calcSide = p.side;
     document.querySelectorAll("#calcSideToggle button").forEach((b) => {

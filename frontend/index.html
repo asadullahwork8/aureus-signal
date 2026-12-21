@@ -270,13 +270,13 @@
               <div class="chart-ohlc mono" id="chartOhlc">Hover over candles to inspect OHLCV</div>
             </div>
             <div class="chart-toggles">
-              <label class="toggle-chip"><input type="checkbox" id="chkTpSl" checked /> TP / SL &amp; Live</label>
+              <label class="toggle-chip"><input type="checkbox" id="chkTpSl" checked /> Locked TP/SL</label>
+              <label class="toggle-chip"><input type="checkbox" id="chkSupertrend" checked /> Supertrend</label>
               <label class="toggle-chip"><input type="checkbox" id="chkVp" checked /> Vol Profile</label>
               <label class="toggle-chip"><input type="checkbox" id="chkPatterns" checked /> Patterns</label>
               <label class="toggle-chip"><input type="checkbox" id="chkStructure" checked /> BOS/CHoCH</label>
               <label class="toggle-chip"><input type="checkbox" id="chkEmas" checked /> EMAs</label>
               <label class="toggle-chip"><input type="checkbox" id="chkVwap" checked /> VWAP</label>
-              <label class="toggle-chip"><input type="checkbox" id="chkPath" /> Path</label>
             </div>
           </div>
 
@@ -449,39 +449,63 @@
           <!-- 4-Factor Composite Breakdown -->
           <div class="factor-grid" id="factorGrid"></div>
 
+          <!-- AUREUS Validator (GG-Shot Style Historical Backtest Card) -->
+          <div class="validator-box" id="validatorBox">
+            <div class="validator-top">
+              <span class="validator-title">GG-PRO VALIDATOR (LIVE BACKTEST)</span>
+              <span class="tag tag-cyan mono" id="validatorScore">SCORE --/100</span>
+            </div>
+            <div class="validator-verdict" id="validatorVerdict">Backtesting recent candles...</div>
+            <div class="validator-stats mono" id="validatorStats">--</div>
+          </div>
+
+          <!-- Signal Lock Bar (Prevents TPs from Changing Mid-Trade!) -->
+          <div class="signal-lock-bar" id="signalLockBar">
+            <div class="lock-left">
+              <span class="lock-pill" id="signalLockPill">&#128274; SIGNAL LOCKED</span>
+              <span class="lock-meta mono" id="signalLockTime">--</span>
+            </div>
+            <button type="button" class="mini-btn" id="unlockNewSignalBtn" title="Unlock and generate a fresh signal from current candles">&#8635; New Signal</button>
+          </div>
+
           <!-- Plan Switcher (Primary vs Alternative) -->
           <div class="segmented full" id="planToggle">
-            <button data-plan="primary" class="active">Primary Suggested Plan</button>
-            <button data-plan="alternative">Alternative Plan</button>
+            <button data-plan="primary" class="active">Locked Primary Plan (&gt;3R)</button>
+            <button data-plan="alternative">Alternative Plan (&gt;3R)</button>
           </div>
 
           <div class="plan-card" id="planCard">
             <div class="plan-head">
               <span class="plan-side-badge" id="planSideBadge">--</span>
               <span class="plan-name" id="planName">--</span>
+              <span class="tag tag-green mono" id="planRrBadge" style="margin-left:auto;">R:R 3.5:1</span>
             </div>
             <div class="plan-fit" id="planFit">--</div>
 
             <div class="levels-grid">
               <div class="level-box entry">
-                <div class="lvl-lbl">SUGGESTED ENTRY ZONE</div>
+                <div class="lvl-lbl">LOCKED ENTRY ZONE</div>
                 <div class="lvl-val mono" id="planEntry">--</div>
               </div>
-              <div class="level-box sl">
-                <div class="lvl-lbl">STOP-LOSS (SL)</div>
+              <div class="level-box sl" id="boxPlanSl">
+                <div class="lvl-lbl">STOP-LOSS (SL) <span id="planSlStatus"></span></div>
                 <div class="lvl-val mono" id="planSl">--</div>
               </div>
-              <div class="level-box tp">
-                <div class="lvl-lbl">TP 1 <span class="rr" id="planRr1"></span></div>
+              <div class="level-box tp" id="boxPlanTp1">
+                <div class="lvl-lbl">TP 1 (BE LOCK) <span class="rr" id="planRr1"></span></div>
                 <div class="lvl-val mono" id="planTp1">--</div>
               </div>
-              <div class="level-box tp">
-                <div class="lvl-lbl">TP 2 <span class="rr" id="planRr2"></span></div>
+              <div class="level-box tp" id="boxPlanTp2">
+                <div class="lvl-lbl">TP 2 (SCALE) <span class="rr" id="planRr2"></span></div>
                 <div class="lvl-val mono" id="planTp2">--</div>
               </div>
-              <div class="level-box tp full-span">
-                <div class="lvl-lbl">TP 3 (EXTENDED RUNNER) <span class="rr" id="planRr3"></span></div>
+              <div class="level-box tp" id="boxPlanTp3">
+                <div class="lvl-lbl">TP 3 (MAIN &gt;3R) <span class="rr" id="planRr3"></span></div>
                 <div class="lvl-val mono" id="planTp3">--</div>
+              </div>
+              <div class="level-box tp" id="boxPlanTp4">
+                <div class="lvl-lbl">TP 4 (RUNNER) <span class="rr" id="planRr4"></span></div>
+                <div class="lvl-val mono" id="planTp4">--</div>
               </div>
             </div>
 
