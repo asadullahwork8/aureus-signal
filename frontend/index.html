@@ -59,6 +59,7 @@
             <button data-value="1m">1m</button>
             <button data-value="5m">5m</button>
             <button data-value="15m" class="active">15m</button>
+            <button data-value="30m">30m</button>
             <button data-value="1h">1H</button>
             <button data-value="4h">4H</button>
             <button data-value="1d">1D</button>
@@ -477,61 +478,88 @@
             <div class="validator-stats mono" id="validatorStats">--</div>
           </div>
 
-          <!-- Shared Global Signal Lock Bar (Same Signal for Every User Globally — No Alternate!) -->
-          <div class="signal-lock-bar" id="signalLockBar">
-            <div class="lock-left">
-              <span class="lock-pill" id="signalLockPill">&#127760; GLOBAL LOCKED SIGNAL</span>
-              <span class="lock-meta mono" id="signalLockTime">--</span>
+          <!-- 4-TAB SIGNAL & MULTI-TIMEFRAME HUB (Primary >=85% | Alternate 75-84% | All Signals | MTF Trends) -->
+          <div class="signal-tabs" id="signalTabs">
+            <button type="button" class="signal-tab-btn active" data-tab="primary">Primary (&ge;85%)</button>
+            <button type="button" class="signal-tab-btn" data-tab="alternate">Alternate (75–84%)</button>
+            <button type="button" class="signal-tab-btn" data-tab="all">All Signals <span class="tab-count mono" id="allSignalsCount">0</span></button>
+            <button type="button" class="signal-tab-btn" data-tab="trends">MTF Trends</button>
+          </div>
+
+          <!-- TAB 1 & 2: PRIMARY (>=85%) / ALTERNATE (75-84%) / SELECTED SIGNAL CARD -->
+          <div id="signalPlanTabPane">
+            <div class="signal-lock-bar" id="signalLockBar">
+              <div class="lock-left">
+                <span class="lock-pill" id="signalLockPill">&#127760; GLOBAL SIGNAL (&ge;85% PRIMARY)</span>
+                <span class="lock-meta mono" id="signalLockTime">--</span>
+              </div>
+              <div style="display:flex; gap:5px; align-items:center;">
+                <span class="tag tag-gold mono" id="signalQuotaMini">0/7</span>
+              </div>
             </div>
-            <div style="display:flex; gap:5px; align-items:center;">
-              <span class="tag tag-gold mono" id="signalQuotaMini">0/7</span>
+
+            <div class="plan-card" id="planCard">
+              <div class="plan-head">
+                <span class="plan-side-badge" id="planSideBadge">--</span>
+                <span class="plan-name" id="planName">--</span>
+                <span class="tag tag-green mono" id="planRrBadge" style="margin-left:auto;">R:R 3.5:1</span>
+              </div>
+              <div class="plan-fit" id="planFit">--</div>
+
+              <div class="levels-grid">
+                <div class="level-box entry">
+                  <div class="lvl-lbl">LOCKED ENTRY ZONE</div>
+                  <div class="lvl-val mono" id="planEntry">--</div>
+                </div>
+                <div class="level-box sl" id="boxPlanSl">
+                  <div class="lvl-lbl">STOP-LOSS (SL) <span id="planSlStatus"></span></div>
+                  <div class="lvl-val mono" id="planSl">--</div>
+                </div>
+                <div class="level-box tp" id="boxPlanTp1">
+                  <div class="lvl-lbl">TP 1 (BE LOCK) <span class="rr" id="planRr1"></span></div>
+                  <div class="lvl-val mono" id="planTp1">--</div>
+                </div>
+                <div class="level-box tp" id="boxPlanTp2">
+                  <div class="lvl-lbl">TP 2 (SCALE) <span class="rr" id="planRr2"></span></div>
+                  <div class="lvl-val mono" id="planTp2">--</div>
+                </div>
+                <div class="level-box tp" id="boxPlanTp3">
+                  <div class="lvl-lbl">TP 3 (MAIN &gt;3R) <span class="rr" id="planRr3"></span></div>
+                  <div class="lvl-val mono" id="planTp3">--</div>
+                </div>
+                <div class="level-box tp" id="boxPlanTp4">
+                  <div class="lvl-lbl">TP 4 (RUNNER) <span class="rr" id="planRr4"></span></div>
+                  <div class="lvl-val mono" id="planTp4">--</div>
+                </div>
+              </div>
+
+              <div class="plan-notes">
+                <div><strong>Trigger:</strong> <span id="planTrigger">--</span></div>
+                <div><strong>Invalidation:</strong> <span id="planInvalidation">--</span></div>
+              </div>
+
+              <div class="plan-btn-row">
+                <button class="btn-outline" id="loadPlanToCalcBtn">Load into Calculator &darr;</button>
+                <button class="btn-gold" type="button" id="trackPlanAlertsBtn">&#128276; Track Plan TPs</button>
+              </div>
             </div>
           </div>
 
-          <div class="plan-card" id="planCard">
-            <div class="plan-head">
-              <span class="plan-side-badge" id="planSideBadge">--</span>
-              <span class="plan-name" id="planName">--</span>
-              <span class="tag tag-green mono" id="planRrBadge" style="margin-left:auto;">R:R 3.5:1</span>
+          <!-- TAB 3: MULTIPLE SIGNALS SELECTOR (CHOOSE ANY QUALIFYING SIGNAL) -->
+          <div id="allSignalsTabPane" class="hidden">
+            <div class="tab-pane-intro">
+              <span>All qualifying <strong>Trendline + RSI</strong> signals (&ge;85% Primary &amp; 75–84% Alternate). Click <strong>Select</strong> on any signal to load it onto the chart &amp; alerts.</span>
             </div>
-            <div class="plan-fit" id="planFit">--</div>
+            <div class="all-signals-list" id="allSignalsList"></div>
+          </div>
 
-            <div class="levels-grid">
-              <div class="level-box entry">
-                <div class="lvl-lbl">LOCKED ENTRY ZONE</div>
-                <div class="lvl-val mono" id="planEntry">--</div>
-              </div>
-              <div class="level-box sl" id="boxPlanSl">
-                <div class="lvl-lbl">STOP-LOSS (SL) <span id="planSlStatus"></span></div>
-                <div class="lvl-val mono" id="planSl">--</div>
-              </div>
-              <div class="level-box tp" id="boxPlanTp1">
-                <div class="lvl-lbl">TP 1 (BE LOCK) <span class="rr" id="planRr1"></span></div>
-                <div class="lvl-val mono" id="planTp1">--</div>
-              </div>
-              <div class="level-box tp" id="boxPlanTp2">
-                <div class="lvl-lbl">TP 2 (SCALE) <span class="rr" id="planRr2"></span></div>
-                <div class="lvl-val mono" id="planTp2">--</div>
-              </div>
-              <div class="level-box tp" id="boxPlanTp3">
-                <div class="lvl-lbl">TP 3 (MAIN &gt;3R) <span class="rr" id="planRr3"></span></div>
-                <div class="lvl-val mono" id="planTp3">--</div>
-              </div>
-              <div class="level-box tp" id="boxPlanTp4">
-                <div class="lvl-lbl">TP 4 (RUNNER) <span class="rr" id="planRr4"></span></div>
-                <div class="lvl-val mono" id="planTp4">--</div>
-              </div>
+          <!-- TAB 4: MULTI-TIMEFRAME TRENDS (1D, 4H, 1H, 30m, 15m, 5m) -->
+          <div id="mtfTrendsTabPane" class="hidden">
+            <div class="mtf-trends-head">
+              <span class="tag tag-cyan" id="mtfOverallBadge">ANALYZING</span>
+              <span class="mono" id="mtfOverallSummary" style="font-size:11.5px; color:var(--text-muted);">Trendline + RSI multi-timeframe matrix</span>
             </div>
-
-            <div class="plan-notes">
-              <div><strong>Trigger:</strong> <span id="planTrigger">--</span></div>
-              <div><strong>Invalidation:</strong> <span id="planInvalidation">--</span></div>
-            </div>
-
-            <div class="plan-btn-row">
-              <button class="btn-outline" id="loadPlanToCalcBtn">Load into Calculator &darr;</button>
-              <button class="btn-gold" type="button" id="trackPlanAlertsBtn">&#128276; Track Plan TPs</button>
-            </div>
+            <div class="mtf-trends-list" id="mtfTrendsList"></div>
           </div>
         </section>
 

@@ -832,90 +832,126 @@ def evaluate_sniper_confluence(
     supertrend_dir: str,
     main_rr: float,
     validator_score: int,
+    trendline_info: Optional[Dict[str, Any]] = None,
+    rsi_info: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Strict 6-Point A+ Sniper Quality Gate:
-    Rather than forcing constant trades, checks all 6 user-required pillars and scores
-    Confluence Quality (0-100%). Only marks 'A+ SNIPER READY' when high confluence aligns;
-    otherwise returns 'STANDBY — WAIT FOR CONFIRMATION' (patiently waiting hours if needed!).
+    Trendline + RSI Driven 6-Point Sniper Quality Gate (NO VWAP / NO CHoCH-BOS dependency):
+    - Primary Signal:   score >= 85%
+    - Alternate Plan:   75% <= score <= 84%
+    - Standby:          score < 75%
     """
     side_dir = "BULLISH" if bias == "BULLISH" else "BEARISH"
     checks = []
     score = 0
 
-    # Check 1: Chart / Harmonic Pattern aligned (20 pts)
-    pat_dir = pattern_info.get("direction", "NEUTRAL")
-    c1_pass = (pat_dir == side_dir) and pattern_info.get("name", "") not in ("Range Structure", "Consolidation")
-    if c1_pass:
+    # Check 1: Outer Trendline Direction & Trendline Retest/Break (25 pts)
+    tl = trendline_info or {}
+    tl_dir = tl.get("direction", "NEUTRAL")
+    retest_ok = bool(retest_info.get("confirmed")) and retest_info.get("direction") == side_dir
+    tl_aligned = (tl_dir == side_dir)
+    c1_pass = tl_aligned or retest_ok
+    if tl_aligned and retest_ok:
+        score += 25
+    elif retest_ok:
         score += 20
+    elif tl_aligned:
+        score += 17
+    tl_detail = tl.get("detail") or retest_info.get("type", "Monitoring outer trendlines")
+    if retest_ok and tl.get("detail"):
+        tl_detail = f"{retest_info.get('type')} · {tl.get('detail')}"
     checks.append({
-        "id": "chart_pattern",
-        "label": "Chart / Harmonic Pattern",
+        "id": "trendline_retest",
+        "label": "Trendline & Retest",
         "passed": c1_pass,
-        "detail": pattern_info.get("name", "Scanning..."),
+        "detail": tl_detail,
     })
 
-    # Check 2: Candlestick Confirmation (20 pts)
-    latest_c = candle_pats.get("latest")
-    c2_pass = bool(candle_pats.get("has_confirmation")) and candle_pats.get("bias") == side_dir
-    if c2_pass:
-        score += 20
-    elif latest_c and latest_c["direction"] == "NEUTRAL":
-        pass  # Doji/Spinning Top = Indecision -> wait!
+    # Check 2: RSI (14) Momentum + RSI Slope + Higher-TF RSI (20 pts)
+    ri = rsi_info or {}
+    r_val = ri.get("rsi")
+    r_htf = ri.get("htf_rsi")
+    r_rising = ri.get("rising")
+    rsi_ok = False
+    rsi_pts = 0
+    if r_val is not None:
+        if side_dir == "BULLISH":
+            if 44 <= r_val <= 68:
+                rsi_pts += 12
+                rsi_ok = True
+            elif r_val < 44 and r_rising:
+                rsi_pts += 11
+                rsi_ok = True
+            if r_rising:
+                rsi_pts += 4
+            if r_htf is not None and r_htf >= 48:
+                rsi_pts += 4
+        else:
+            if 32 <= r_val <= 56:
+                rsi_pts += 12
+                rsi_ok = True
+            elif r_val > 56 and (r_rising is False):
+                rsi_pts += 11
+                rsi_ok = True
+            if r_rising is False:
+                rsi_pts += 4
+            if r_htf is not None and r_htf <= 52:
+                rsi_pts += 4
+    score += min(20, rsi_pts)
+    c2_pass = rsi_ok and rsi_pts >= 14
     checks.append({
-        "id": "candle_confirm",
-        "label": "Candlestick Confirmation",
+        "id": "rsi_momentum",
+        "label": "RSI (14) + MTF RSI",
         "passed": c2_pass,
-        "detail": f"{latest_c['name']} ({latest_c['bars_ago']} bars ago)" if latest_c else "Waiting for Engulfing / Hammer / Pin Bar / Star",
+        "detail": f"RSI {r_val if r_val is not None else '--'} ({'Rising' if r_rising else 'Falling'}) · HTF RSI {r_htf if r_htf is not None else '--'}",
     })
 
-    # Check 3: Breakout & Retest / Trendline Retest (20 pts)
-    c3_pass = bool(retest_info.get("confirmed")) and retest_info.get("direction") == side_dir
+    # Check 3: Chart / Flag / Harmonic Pattern aligned (20 pts)
+    pat_dir = pattern_info.get("direction", "NEUTRAL")
+    c3_pass = (pat_dir == side_dir) and pattern_info.get("name", "") not in ("Range Structure", "Consolidation")
     if c3_pass:
         score += 20
     checks.append({
-        "id": "breakout_retest",
-        "label": "Breakout & Retest / Trendline",
+        "id": "chart_pattern",
+        "label": "Chart / Flag / Harmonic Pattern",
         "passed": c3_pass,
-        "detail": retest_info.get("type", "Awaiting clean retest"),
+        "detail": pattern_info.get("name", "Scanning..."),
     })
 
-    # Check 4: Multi-Timeframe Demand / Supply Zone Alignment (15 pts)
+    # Check 4: Candlestick Confirmation (15 pts)
+    latest_c = candle_pats.get("latest")
+    c4_pass = bool(candle_pats.get("has_confirmation")) and candle_pats.get("bias") == side_dir
+    if c4_pass:
+        score += 15
+    checks.append({
+        "id": "candle_confirm",
+        "label": "Candlestick Confirmation",
+        "passed": c4_pass,
+        "detail": f"{latest_c['name']} ({latest_c['bars_ago']} bars ago)" if latest_c else "Waiting for Engulfing / Hammer / Pin Bar / Star",
+    })
+
+    # Check 5: Multi-Timeframe Demand / Supply Zone Alignment (10 pts)
     tf_active = mtf_zones.get("active", {})
     tf_1h = mtf_zones.get("h1", {})
     tf_1d = mtf_zones.get("d1", {})
     wanted_zone = "IN_DEMAND" if side_dir == "BULLISH" else "IN_SUPPLY"
     in_any_zone = any(z.get("price_in_zone") == wanted_zone for z in (tf_active, tf_1h, tf_1d))
     has_fvg = any(len(z.get("fvgs") or []) > 0 for z in (tf_active, tf_1h))
-    c4_pass = in_any_zone or has_fvg
+    c5_pass = in_any_zone or has_fvg
     if in_any_zone:
-        score += 15
-    elif has_fvg:
         score += 10
+    elif has_fvg:
+        score += 7
     zone_txt = (
         f"Price at {'Demand' if side_dir == 'BULLISH' else 'Supply'} Zone"
         if in_any_zone
-        else (f"FVG Imbalance active · Watch {'Demand' if side_dir == 'BULLISH' else 'Supply'}" if has_fvg else "Mid-range — wait for Demand/Supply zone")
+        else (f"Active Imbalance · Watch {'Demand' if side_dir == 'BULLISH' else 'Supply'}" if has_fvg else "Mid-range — watch key S/R zone")
     )
     checks.append({
         "id": "mtf_zones",
-        "label": "MTF Demand / Supply & FVG",
-        "passed": c4_pass,
-        "detail": zone_txt,
-    })
-
-    # Check 5: GG-Pro Supertrend + Validator Alignment (15 pts)
-    st_aligned = (supertrend_dir == "BULL" and side_dir == "BULLISH") or (supertrend_dir == "BEAR" and side_dir == "BEARISH")
-    c5_pass = st_aligned and validator_score >= 55
-    if st_aligned:
-        score += 10
-    if validator_score >= 60:
-        score += 5
-    checks.append({
-        "id": "gg_pro_trend",
-        "label": "Supertrend + GG-Pro Validator",
+        "label": "MTF Demand / Supply Zones",
         "passed": c5_pass,
-        "detail": f"Supertrend {supertrend_dir} · Validator {validator_score}/100",
+        "detail": zone_txt,
     })
 
     # Check 6: Strict Risk-to-Reward > 3.0:1 (10 pts)
@@ -930,24 +966,35 @@ def evaluate_sniper_confluence(
     })
 
     passed_count = sum(1 for c in checks if c["passed"])
-    # STRICT >= 94% SETUP QUALITY GATE (NEVER emit a signal even slightly below 94%!)
-    MIN_REQUIRED_SCORE = 94
-    if score >= MIN_REQUIRED_SCORE and passed_count == len(checks) and c6_pass:
-        grade = f"A++ ELITE ({score}% >= 94%)"
-        status = "SIGNAL_READY"
-        advice = "All 6 institutional sniper pillars aligned (>= 94% setup quality, >3:1 R:R across TPs). Official signal unlocked."
+    PRIMARY_MIN = 85
+    ALTERNATE_MIN = 75
+
+    if score >= PRIMARY_MIN and c6_pass:
+        tier = "PRIMARY"
+        grade = f"PRIMARY SIGNAL ({score}% >= 85%)"
+        status = "PRIMARY_SIGNAL"
+        advice = f"Primary Trendline + RSI signal unlocked ({score}% >= 85%, R:R {main_rr}:1). Official global signal active."
+    elif score >= ALTERNATE_MIN and c6_pass:
+        tier = "ALTERNATE"
+        grade = f"ALTERNATE PLAN ({score}% · 75–84%)"
+        status = "ALTERNATE_SIGNAL"
+        advice = f"Setup scored {score}% (75–84% band) — placed in Alternate Plan tab. Use tighter confirmation until >= 85%."
     else:
-        grade = f"STANDBY ({score}% < 94%)"
-        status = "NO_SIGNAL_BELOW_94"
+        tier = "STANDBY"
+        grade = f"STANDBY ({score}% < 75%)"
+        status = "NO_SIGNAL_BELOW_75"
         missing = [c["label"] for c in checks if not c["passed"]][:3]
         advice = (
-            f"Strict >= 94% Quality Gate Active (current setup: {score}% — below 94% threshold). "
-            f"NO SIGNAL emitted. Patiently waiting for: {', '.join(missing) if missing else 'full 6/6 confluence'}."
+            f"Setup at {score}% (below 75% Alternate / 85% Primary threshold). "
+            f"Waiting for: {', '.join(missing) if missing else 'Trendline + RSI alignment'}."
         )
 
     return {
         "confluence_score": score,
-        "min_required_score": MIN_REQUIRED_SCORE,
+        "min_primary_score": PRIMARY_MIN,
+        "min_alternate_score": ALTERNATE_MIN,
+        "min_required_score": PRIMARY_MIN,
+        "tier": tier,
         "passed_count": passed_count,
         "total_checks": len(checks),
         "grade": grade,

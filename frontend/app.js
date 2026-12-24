@@ -8,7 +8,8 @@ const state = {
   market: "futures",
   mode: "intraday",
   timeframe: "15m",
-  selectedPlanKey: "primary",
+  activeSignalTab: "primary", // "primary" | "alternate" | "all" | "trends"
+  selectedSignalId: null,     // user-picked signal ID from All Signals tab (optional)
   calcSide: "SELL",
   newsFilter: "ALL",
   watchlist: loadWatchlist(),
@@ -57,8 +58,17 @@ function applySavedOverlayCheckboxes() {
 
 function getSharedOfficialSignal(a) {
   if (!a) return null;
-  if (a.shared_signal) return a.shared_signal;
-  return null;
+  // 1. If user explicitly chose a specific signal from the "All Signals" tab, honor that selection!
+  if (state.selectedSignalId && Array.isArray(a.all_signals)) {
+    const picked = a.all_signals.find((s) => s.signal_id === state.selectedSignalId);
+    if (picked) return picked;
+  }
+  // 2. If viewing Alternate (75-84%) tab, return the Alternate signal
+  if (state.activeSignalTab === "alternate") {
+    return a.alternate_signal || null;
+  }
+  // 3. Default: Primary (>=85%) signal
+  return a.shared_signal || null;
 }
 
 window.getActiveLockedPlan = () => {
@@ -198,7 +208,7 @@ function updateLiveGauge(livePrice) {
   } else {
     const sig = getSharedOfficialSignal(a);
     const scPct = sig?.setup_score ?? a.sniper?.gate?.confluence_score ?? 0;
-    distEl.textContent = `STANDBY (${scPct}% < 94% Gate — No Forced Signal)`;
+    distEl.textContent = `STANDBY (${scPct}% · Primary ≥85% / Alt 75–84%)`;
     distEl.style.color = "#f5b942";
   }
 }
@@ -1003,8 +1013,8 @@ function renderSignalAndPlan(a) {
   const bd = sc.breakdown;
   const w = sc.weights || { technical: 0.4, momentum: 0.2, macro_derivatives: 0.2, news_sentiment: 0.2 };
   const factors = [
-    { name: `${isIntra ? "Intraday Trend/VWAP" : "Technical Trend"} (${Math.round(w.technical * 100)}%)`, val: bd.technical },
-    { name: `Momentum (${Math.round(w.momentum * 100)}%)`, val: bd.momentum },
+    { name: `Trendline + EMA (${Math.round(w.technical * 100)}%)`, val: bd.technical },
+    { name: `RSI Momentum (${Math.round(w.momentum * 100)}%)`, val: bd.momentum },
     { name: `${a.is_gold ? "Macro DXY/10Y" : "Derivatives/BTC"} (${Math.round(w.macro_derivatives * 100)}%)`, val: bd.macro_derivatives },
     { name: `Public News (${Math.round(w.news_sentiment * 100)}%)`, val: bd.news_sentiment },
   ];
@@ -1040,7 +1050,17 @@ function renderSignalAndPlan(a) {
     }
   }
 
-  // SINGLE Global Shared Signal with STRICT >= 94% Quality Gate (NO sub-94% signals emitted!)
+  // Update All Signals tab count & render tabs cleanly
+  const allSigs = Array.isArray(a.all_signals) ? a.all_signals : [];
+  const cntEl = document.getElementById("allSignalsCount");
+  if (cntEl) cntEl.textContent = String(allSigs.length);
+
+  renderAllSignalsTab(a);
+  renderMtfTrendsTab(a);
+  syncSignalTabVisibility();
+
+  // Primary (>=85%), Alternate (75-84%), or User-Chosen Signal from All Signals tab
+  const isAltTab = (state.activeSignalTab === "alternate" && !state.selectedSignalId);
   const shared = getSharedOfficialSignal(a);
   const hasSig = !!(shared && shared.has_active_signal && shared.plan);
   const plan = hasSig ? shared.plan : null;
@@ -1054,32 +1074,39 @@ function renderSignalAndPlan(a) {
     lockBar.classList.remove("completed", "stopped");
     if (!hasSig) {
       const curSc = shared?.setup_score ?? a.sniper?.gate?.confluence_score ?? 0;
-      lockPill.innerHTML = `&#9203; NO ACTIVE SIGNAL · STRICT &ge;94% GATE`;
-      lockTime.textContent = `Current Setup ${curSc}% (< 94% Required) · Waiting Patiently`;
+      if (isAltTab) {
+        lockPill.innerHTML = `&#9203; NO ALTERNATE PLAN (75–84%) RIGHT NOW`;
+        lockTime.textContent = `Current Setup ${curSc}% · Check Primary (≥85%) or All Signals tab`;
+      } else {
+        lockPill.innerHTML = `&#9203; STANDBY · PRIMARY GATE &ge;85%`;
+        lockTime.textContent = `Current Setup ${curSc}% (< 85% Primary · 75–84% goes to Alternate)`;
+      }
     } else {
-      const sigTag = `${shared.signal_id || "GLOBAL"} · ${shared.locked_at_utc || "SYNCED"} (${shared.setup_score || 94}%)`;
+      const tierBadge = shared.tier === "ALTERNATE" ? "ALTERNATE 75–84%" : "PRIMARY ≥85%";
+      const chosenTag = state.selectedSignalId ? "★ SELECTED · " : "";
+      const sigTag = `${chosenTag}${shared.signal_id || "GLOBAL"} · ${shared.locked_at_utc || "SYNCED"} (${shared.setup_score || 85}%)`;
       if (prog.status === "COMPLETED" || prog.tp4Hit || prog.tp3Hit) {
         lockBar.classList.add("completed");
-        lockPill.innerHTML = "&#127942; GLOBAL SIGNAL (&ge;94%) · TP3/TP4 HIT SUCCESSFULLY";
+        lockPill.innerHTML = `&#127942; ${tierBadge} · TP3/TP4 HIT SUCCESSFULLY`;
         lockTime.textContent = sigTag;
       } else if (prog.status === "STOPPED" || prog.slHit) {
         lockBar.classList.add("stopped");
-        lockPill.innerHTML = "&#128721; GLOBAL SIGNAL · SL HIT (Awaiting Next >=94% Setup)";
+        lockPill.innerHTML = `&#128721; ${tierBadge} · SL HIT`;
         lockTime.textContent = sigTag;
       } else if (prog.status === "BE_CLOSED") {
         lockBar.classList.add("completed");
-        lockPill.innerHTML = "&#128274; GLOBAL SIGNAL · TP1 BOOKED (BE CLOSED)";
+        lockPill.innerHTML = `&#128274; ${tierBadge} · TP1 BOOKED (BE CLOSED)`;
         lockTime.textContent = sigTag;
       } else if (prog.tp2Hit) {
         lockBar.classList.add("completed");
-        lockPill.innerHTML = "&#127760; GLOBAL LOCKED (&ge;94%) · TP2 HIT (Trail SL)";
+        lockPill.innerHTML = `&#127760; ${tierBadge} · TP2 HIT (Trail SL)`;
         lockTime.textContent = sigTag;
       } else if (prog.tp1Hit) {
         lockBar.classList.add("completed");
-        lockPill.innerHTML = "&#127760; GLOBAL LOCKED (&ge;94%) · TP1 HIT (Move SL to BE)";
+        lockPill.innerHTML = `&#127760; ${tierBadge} · TP1 HIT (Move SL to BE)`;
         lockTime.textContent = sigTag;
       } else {
-        lockPill.innerHTML = "&#127760; GLOBAL SHARED SIGNAL (&ge;94% VERIFIED)";
+        lockPill.innerHTML = `&#127760; ${tierBadge} GLOBAL SIGNAL`;
         lockTime.textContent = sigTag;
       }
     }
@@ -1093,16 +1120,19 @@ function renderSignalAndPlan(a) {
     const watchNeck = shared?.watching_neckline;
     const missing = (shared?.missing_checks && shared.missing_checks.length)
       ? shared.missing_checks.join(", ")
-      : "full 6/6 confluence (>= 94%)";
+      : "Trendline + RSI confirmation";
 
     badge.textContent = "WAIT";
     badge.className = "plan-side-badge";
-    document.getElementById("planName").textContent = `Standby — No Setup >= 94% Yet (Now ${curSc}%)`;
-    if (rrBadge) rrBadge.textContent = "MIN 94%";
-    document.getElementById("planFit").textContent =
-      `Strict >= 94% Quality Filter Active (same for all users). Bot refuses to force weak setups — will wait hours if needed until all pillars align.`;
+    document.getElementById("planName").textContent = isAltTab
+      ? `No Alternate Plan (75–84%) Active Right Now`
+      : `Standby — No Primary ≥85% Setup Yet (Now ${curSc}%)`;
+    if (rrBadge) rrBadge.textContent = isAltTab ? "75–84%" : "MIN 85%";
+    document.getElementById("planFit").textContent = allSigs.length
+      ? `${allSigs.length} qualifying signal(s) available in the "All Signals" tab — open it to pick any active timeframe setup!`
+      : `Trendline + RSI Gate Active: Primary ≥85% · Alternate 75–84% · Below 75% stays in Standby.`;
 
-    document.getElementById("planEntry").textContent = "-- (WAITING >=94%)";
+    document.getElementById("planEntry").textContent = isAltTab ? "-- (NO 75–84% SETUP)" : "-- (WAITING ≥85%)";
     document.getElementById("planSl").textContent = "--";
     document.getElementById("planTp1").textContent = "--";
     document.getElementById("planTp2").textContent = "--";
@@ -1120,16 +1150,16 @@ function renderSignalAndPlan(a) {
     document.getElementById("boxPlanSl")?.classList.remove("sl-hit-done");
 
     document.getElementById("planTrigger").textContent =
-      `Monitoring ${watchPat}${watchNeck ? ` (Key Level: $${fmtPrice(watchNeck, dec)})` : ""}. Missing for >=94%: ${missing}.`;
+      `Monitoring ${watchPat}${watchNeck ? ` (Key Level: $${fmtPrice(watchNeck, dec)})` : ""}. Waiting for: ${missing}.`;
     document.getElementById("planInvalidation").textContent =
-      "No active trade signal right now — capital protected until >= 94% multi-pillar confirmation closes.";
+      "No forced setup below 75% — capital protected until Trendline + RSI confluence reaches 75–84% (Alternate) or ≥85% (Primary).";
     return;
   }
 
   badge.textContent = plan.side;
   badge.className = `plan-side-badge ${plan.side}`;
   document.getElementById("planName").textContent = plan.title;
-  if (rrBadge) rrBadge.textContent = `R:R ${plan.rr_tp3}:1 ✓`;
+  if (rrBadge) rrBadge.textContent = `${shared.setup_score}% · R:R ${plan.rr_tp3}:1`;
   document.getElementById("planFit").textContent = plan.market_fit;
 
   document.getElementById("planEntry").textContent = `$${fmtPrice(plan.entry_zone[0], dec)} – $${fmtPrice(plan.entry_zone[1], dec)}`;
@@ -1154,6 +1184,122 @@ function renderSignalAndPlan(a) {
 
   document.getElementById("planTrigger").textContent = plan.trigger;
   document.getElementById("planInvalidation").textContent = plan.invalidation;
+}
+
+function syncSignalTabVisibility() {
+  const planPane = document.getElementById("signalPlanTabPane");
+  const allPane = document.getElementById("allSignalsTabPane");
+  const trendsPane = document.getElementById("mtfTrendsTabPane");
+  const tab = state.activeSignalTab;
+  if (planPane) planPane.classList.toggle("hidden", tab === "all" || tab === "trends");
+  if (allPane) allPane.classList.toggle("hidden", tab !== "all");
+  if (trendsPane) trendsPane.classList.toggle("hidden", tab !== "trends");
+  document.querySelectorAll("#signalTabs .signal-tab-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.tab === tab);
+  });
+}
+
+function renderAllSignalsTab(a) {
+  const listEl = document.getElementById("allSignalsList");
+  if (!listEl) return;
+  const dec = a.price_decimals ?? 2;
+  const sigs = Array.isArray(a.all_signals) ? a.all_signals : [];
+  const activeSig = getSharedOfficialSignal(a);
+
+  if (!sigs.length) {
+    listEl.innerHTML = `<div class="alert-empty">No qualifying ≥75% Trendline + RSI signals across 5m–1D right now. Bot is waiting patiently for clean setups.</div>`;
+    return;
+  }
+
+  listEl.innerHTML = sigs.map((s) => {
+    const p = s.plan;
+    const isSelected = activeSig && activeSig.signal_id === s.signal_id;
+    const tierCls = s.tier === "PRIMARY" ? "tag-green" : "tag-gold";
+    const tierTxt = s.tier === "PRIMARY" ? `PRIMARY ${s.setup_score}%` : `ALT ${s.setup_score}%`;
+    const statusTxt = s.progress?.tp3Hit ? "TP3 HIT" : (s.progress?.tp1Hit ? "TP1 HIT" : s.progress?.status || "ACTIVE");
+    return `
+      <div class="sig-choice-card ${isSelected ? "selected" : ""}">
+        <div class="sig-choice-top">
+          <span class="plan-side-badge ${p.side}" style="font-size:10px; padding:2px 7px;">${p.side}</span>
+          <span class="tag tag-cyan mono">${s.timeframe.toUpperCase()}</span>
+          <span class="tag ${tierCls} mono">${tierTxt}</span>
+          <span class="tag mono" style="margin-left:auto;">${statusTxt}</span>
+        </div>
+        <div class="sig-choice-levels mono">
+          <div><span style="color:var(--text-muted)">ENTRY:</span> $${fmtPrice(p.entry_mid, dec)}</div>
+          <div class="text-red"><span>SL:</span> $${fmtPrice(p.stop_loss, dec)}</div>
+          <div class="text-green"><span>TP3:</span> $${fmtPrice(p.tp3, dec)}</div>
+        </div>
+        <div class="sig-choice-foot">
+          <span>${s.reason_summary || "Trendline + RSI"} · ${s.locked_at_utc}</span>
+          <button type="button" class="${isSelected ? "btn-gold" : "mini-btn"} select-sig-btn" data-sig-id="${s.signal_id}" data-sig-tier="${s.tier}">
+            ${isSelected ? "✓ Active" : "Select"}
+          </button>
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  listEl.querySelectorAll(".select-sig-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.selectedSignalId = btn.dataset.sigId;
+      state.activeSignalTab = btn.dataset.sigTier === "ALTERNATE" ? "alternate" : "primary";
+      if (state.data?.analysis) {
+        renderSignalAndPlan(state.data.analysis);
+        renderChartOverlays();
+        updateLiveGauge(lastCandle?.close || state.data.analysis.current_price);
+      }
+    });
+  });
+}
+
+function renderMtfTrendsTab(a) {
+  const listEl = document.getElementById("mtfTrendsList");
+  const badgeEl = document.getElementById("mtfOverallBadge");
+  const sumEl = document.getElementById("mtfOverallSummary");
+  if (!listEl) return;
+  const mt = a.mtf_trends;
+  if (!mt || !Array.isArray(mt.items)) {
+    listEl.innerHTML = `<div class="alert-empty">Loading multi-timeframe Trendline + RSI trends...</div>`;
+    return;
+  }
+
+  if (badgeEl) {
+    badgeEl.textContent = `OVERALL: ${mt.overall}`;
+    badgeEl.className = `tag ${mt.overall === "BULLISH" ? "tag-green" : (mt.overall === "BEARISH" ? "tag-red" : "tag-gold")}`;
+  }
+  if (sumEl) sumEl.textContent = mt.summary || "";
+
+  listEl.innerHTML = mt.items.map((item) => {
+    const isCur = item.tf === state.timeframe;
+    const arrow = item.trend === "BULLISH" ? "▲" : (item.trend === "BEARISH" ? "▼" : "●");
+    return `
+      <div class="mtf-trend-row ${isCur ? "active-tf" : ""}" data-tf="${item.tf}" title="Click to switch chart to ${item.label}">
+        <div class="mtf-trend-left">
+          <div class="mtf-trend-tf">${item.label} ${isCur ? '<span class="tag tag-cyan" style="font-size:9px; margin-left:4px;">VIEWING</span>' : ""}</div>
+          <div class="mtf-trend-meta">Trendline: <strong>${item.trendline_dir}</strong> · ${item.ema_note}</div>
+        </div>
+        <div class="mtf-trend-right">
+          <span class="trend-pill ${item.trend}">${item.trend} ${arrow}</span>
+          <span class="mono" style="font-size:10.5px; color:var(--text-muted);">RSI(14): ${item.rsi14 ?? "--"} (${item.rsi_state})</span>
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  listEl.querySelectorAll(".mtf-trend-row").forEach((row) => {
+    row.addEventListener("click", () => {
+      const targetTf = row.dataset.tf;
+      if (!targetTf || targetTf === state.timeframe) return;
+      state.timeframe = targetTf;
+      state.selectedSignalId = null;
+      document.querySelectorAll("#tfToggle button").forEach((b) => {
+        b.classList.toggle("active", b.dataset.value === targetTf);
+      });
+      hasFittedCurrentView = false;
+      fetchDashboard();
+    });
+  });
 }
 
 function renderIndicatorSubPanes(a, shouldFit = false) {
@@ -1663,8 +1809,25 @@ function bindEvents() {
       document.querySelectorAll("#tfToggle button").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       state.timeframe = btn.dataset.value;
+      state.selectedSignalId = null;
       hasFittedCurrentView = false;
       fetchDashboard();
+    });
+  });
+
+  document.querySelectorAll("#signalTabs .signal-tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tab = btn.dataset.tab;
+      state.activeSignalTab = tab;
+      if (tab === "primary" || tab === "alternate") {
+        state.selectedSignalId = null;
+      }
+      syncSignalTabVisibility();
+      if (state.data?.analysis) {
+        renderSignalAndPlan(state.data.analysis);
+        renderChartOverlays();
+        updateLiveGauge(lastCandle?.close || state.data.analysis.current_price);
+      }
     });
   });
 

@@ -130,21 +130,26 @@ async def build_dashboard_payload(
 
     spot_gold_live = await fetch_live_spot_gold(session) if exchange == "spot_xau" else None
 
-    candles, anchor_1h_candles, daily_candles, tickers, macro, news = await asyncio.gather(
-        get_candles(timeframe, spot_gold_live),
-        get_candles("1h", spot_gold_live) if timeframe != "1h" else asyncio.sleep(0, result=None),
-        get_candles("1d", spot_gold_live),
+    # Fetch active timeframe + all MTF trend/signal timeframes (5m, 15m, 30m, 1h, 4h, 1d) in parallel without duplicates
+    mtf_needed = ["5m", "15m", "30m", "1h", "4h", "1d"]
+    unique_tfs = list(dict.fromkeys([timeframe] + mtf_needed))
+
+    tf_results = await asyncio.gather(
+        *[get_candles(tf, spot_gold_live) for tf in unique_tfs],
         fetch_exchange_tickers(session, asset),
         get_macro(),
         get_news(),
     )
+    tf_map = dict(zip(unique_tfs, tf_results[:len(unique_tfs)]))
+    tickers, macro, news = tf_results[len(unique_tfs):]
+
+    candles = tf_map.get(timeframe) or []
+    anchor_1h_candles = tf_map.get("1h") or candles
+    daily_candles = tf_map.get("1d") or candles
+    mtf_candles = {tf: (tf_map.get(tf) or []) for tf in mtf_needed}
+
     if spot_gold_live and spot_gold_live.get("available"):
         macro = dict(macro, spot_gold=spot_gold_live)
-
-    if anchor_1h_candles is None:
-        anchor_1h_candles = candles
-    if not daily_candles:
-        daily_candles = candles
 
     analysis = analyze_market(
         symbol=asset,
@@ -158,6 +163,7 @@ async def build_dashboard_payload(
         tickers=tickers,
         macro=macro,
         news=news,
+        mtf_candles=mtf_candles,
     )
 
     # Strip bulky raw daily candles from macro response

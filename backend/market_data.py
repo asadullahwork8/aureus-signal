@@ -14,12 +14,13 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 }
 
-BINANCE_TF_MAP = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "1h", "4h": "4h", "1d": "1d"}
-BYBIT_TF_MAP = {"1m": "1", "5m": "5", "15m": "15", "1h": "60", "4h": "240", "1d": "D"}
+BINANCE_TF_MAP = {"1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m", "1h": "1h", "4h": "4h", "1d": "1d"}
+BYBIT_TF_MAP = {"1m": "1", "5m": "5", "15m": "15", "30m": "30", "1h": "60", "4h": "240", "1d": "D"}
 YAHOO_TF_MAP = {
     "1m": ("1d", "1m"),
     "5m": ("5d", "5m"),
     "15m": ("5d", "15m"),
+    "30m": ("1mo", "30m"),
     "1h": ("1mo", "60m"),
     "4h": ("3mo", "60m"),  # resampled to 4h
     "1d": ("1y", "1d"),

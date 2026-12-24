@@ -543,10 +543,10 @@ function initAlertCenter() {
     if (!a || !plan) {
       showToastNotification({
         kind: "ALMOST_HIT",
-        badge: "STRICT 94%+ GATE",
+        badge: "TRENDLINE + RSI GATE",
         symbol: window.state?.asset || "GOLD",
-        title: "No Active Signal Yet (Standby)",
-        body: "Current setup is below 94% confluence. Wait for an A++ (>=94%) signal or enter your own levels in Custom Entry Calculator.",
+        title: "No Active Signal Selected Yet",
+        body: "Select a Primary (≥85%) or Alternate (75–84%) signal from the Signal Tabs, or enter your own levels in the Custom Entry Calculator.",
       });
       return;
     }

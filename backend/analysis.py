@@ -17,6 +17,8 @@ from backend.sniper_engine import (
     detect_supply_demand_and_fvg,
     detect_breakout_and_retest,
     evaluate_sniper_confluence,
+    _best_outer_trendline,
+    _calc_local_atr,
 )
 
 
@@ -490,81 +492,264 @@ def run_validator_backtest(
     }
 
 
-def compute_deterministic_shared_signal(
+def analyze_trendline_context(
+    candles: List[Dict[str, Any]],
+    atr_val: Optional[float] = None,
+    is_intraday: bool = True,
+) -> Dict[str, Any]:
+    """
+    Pure Outer-Envelope Trendline Analysis (Support & Resistance trendline slopes + price position).
+    ZERO VWAP / ZERO CHoCH-BOS dependency.
+    """
+    recent = candles[-100:] if len(candles) > 100 else candles
+    if len(recent) < 18:
+        return {
+            "direction": "NEUTRAL",
+            "slope_dir": "SIDEWAYS",
+            "score": 0.0,
+            "upper_level": None,
+            "lower_level": None,
+            "detail": "Building outer trendlines",
+        }
+
+    atr_v = atr_val or _calc_local_atr(recent, 14)
+    highs, lows = _extract_pivots(recent, window=3 if is_intraday else 4)
+    up_tl = _best_outer_trendline(recent, highs, is_upper=True, atr_val=atr_v)
+    lo_tl = _best_outer_trendline(recent, lows, is_upper=False, atr_val=atr_v)
+
+    n = len(recent)
+    cur = recent[-1]["close"]
+    score = 0.0
+    upper_lvl = None
+    lower_lvl = None
+    notes = []
+
+    if up_tl:
+        s_u = up_tl["slope"]
+        upper_lvl = up_tl["p2"]["price"] + s_u * ((n - 1) - up_tl["p2"]["idx"])
+        if s_u > 0:
+            score += 18.0
+            notes.append("Rising Resistance TL")
+        elif s_u < 0:
+            score -= 18.0
+            notes.append("Falling Resistance TL")
+        if cur > upper_lvl + atr_v * 0.15:
+            score += 24.0
+            notes.append("Bullish TL Breakout")
+        elif abs(cur - upper_lvl) <= atr_v * 0.65 and cur <= upper_lvl:
+            score -= 10.0
+
+    if lo_tl:
+        s_l = lo_tl["slope"]
+        lower_lvl = lo_tl["p2"]["price"] + s_l * ((n - 1) - lo_tl["p2"]["idx"])
+        if s_l > 0:
+            score += 22.0
+            notes.append("Rising Support TL")
+        elif s_l < 0:
+            score -= 22.0
+            notes.append("Falling Support TL")
+        if cur < lower_lvl - atr_v * 0.15:
+            score -= 24.0
+            notes.append("Bearish TL Breakdown")
+        elif abs(cur - lower_lvl) <= atr_v * 0.65 and cur >= lower_lvl:
+            score += 10.0
+
+    if score >= 14:
+        direction = "BULLISH"
+        slope_dir = "UPWARD"
+    elif score <= -14:
+        direction = "BEARISH"
+        slope_dir = "DOWNWARD"
+    else:
+        direction = "NEUTRAL"
+        slope_dir = "SIDEWAYS"
+
+    return {
+        "direction": direction,
+        "slope_dir": slope_dir,
+        "score": max(-60.0, min(60.0, round(score, 1))),
+        "upper_level": _r(upper_lvl, cur) if upper_lvl is not None else None,
+        "lower_level": _r(lower_lvl, cur) if lower_lvl is not None else None,
+        "detail": " · ".join(notes[:2]) if notes else f"Outer Trendlines {slope_dir}",
+    }
+
+
+def compute_mtf_trends(
+    mtf_candles: Dict[str, List[Dict[str, Any]]],
+    price_ref: float,
+) -> Dict[str, Any]:
+    """
+    Computes clear BULLISH / BEARISH Trendline + RSI + EMA trends for:
+    Daily (1D), 4 Hours (4H), 1 Hour (1H), 30 Minutes (30m), 15 Minutes (15m), 5 Minutes (5m).
+    """
+    tf_meta = [
+        ("1d", "Daily (1D)"),
+        ("4h", "4 Hours (4H)"),
+        ("1h", "1 Hour (1H)"),
+        ("30m", "30 Minutes (30m)"),
+        ("15m", "15 Minutes (15m)"),
+        ("5m", "5 Minutes (5m)"),
+    ]
+    items: List[Dict[str, Any]] = []
+    bull_count = 0
+    bear_count = 0
+
+    for tf_key, label in tf_meta:
+        cands = mtf_candles.get(tf_key) or []
+        if len(cands) < 15:
+            items.append({
+                "tf": tf_key,
+                "label": label,
+                "trend": "NEUTRAL",
+                "strength": "WAITING",
+                "trendline_dir": "SIDEWAYS",
+                "trendline_detail": "Loading candles",
+                "rsi14": None,
+                "rsi_state": "--",
+                "ema_note": "--",
+                "price": None,
+            })
+            continue
+
+        closes = [c["close"] for c in cands]
+        cur = closes[-1]
+        is_intra_tf = tf_key in ("5m", "15m", "30m", "1h")
+        atr_v = atr_calc(cands, 14) or (cur * 0.002)
+        tl = analyze_trendline_context(cands, atr_v, is_intraday=is_intra_tf)
+        rsi_arr = rsi_series(closes, 14)
+        r_now = rsi_arr[-1] if rsi_arr else None
+        r_prev = rsi_arr[-2] if len(rsi_arr) >= 2 else r_now
+        e20 = ema_series(closes, 20)[-1] if len(closes) >= 20 else cur
+        e50 = ema_series(closes, 50)[-1] if len(closes) >= 50 else e20
+
+        # Score purely from Trendline (45%) + RSI (35%) + EMA20/50 (20%)
+        t_score = 0.0
+        t_score += tl["score"] * 0.75  # up to +-45
+        if r_now is not None:
+            if r_now >= 55:
+                t_score += 25.0
+            elif r_now >= 50:
+                t_score += 10.0
+            elif r_now <= 45:
+                t_score -= 25.0
+            else:
+                t_score -= 10.0
+            if r_prev is not None:
+                t_score += 10.0 if r_now > r_prev else (-10.0 if r_now < r_prev else 0.0)
+        if e20 and e50:
+            if cur > e20 and e20 > e50:
+                t_score += 20.0
+                ema_note = "Above EMA20 > EMA50"
+            elif cur < e20 and e20 < e50:
+                t_score -= 20.0
+                ema_note = "Below EMA20 < EMA50"
+            elif cur > e20:
+                t_score += 8.0
+                ema_note = "Above EMA20"
+            else:
+                t_score -= 8.0
+                ema_note = "Below EMA20"
+        else:
+            ema_note = "--"
+
+        trend = "BULLISH" if t_score >= 0 else "BEARISH"
+        if trend == "BULLISH":
+            bull_count += 1
+        else:
+            bear_count += 1
+
+        strength = "STRONG" if abs(t_score) >= 42 else ("MODERATE" if abs(t_score) >= 18 else "EARLY")
+        if r_now is None:
+            rsi_state = "--"
+        elif r_now >= 70:
+            rsi_state = "OVERBOUGHT"
+        elif r_now <= 30:
+            rsi_state = "OVERSOLD"
+        elif r_now >= 54:
+            rsi_state = "BULLISH"
+        elif r_now <= 46:
+            rsi_state = "BEARISH"
+        else:
+            rsi_state = "MID-LINE"
+
+        items.append({
+            "tf": tf_key,
+            "label": label,
+            "trend": trend,
+            "strength": strength,
+            "score": round(t_score, 1),
+            "trendline_dir": tl["slope_dir"],
+            "trendline_detail": tl["detail"],
+            "rsi14": r_now,
+            "rsi_state": rsi_state,
+            "ema_note": ema_note,
+            "price": _r(cur, price_ref),
+        })
+
+    total = bull_count + bear_count
+    overall = "BULLISH" if bull_count > bear_count else ("BEARISH" if bear_count > bull_count else "MIXED")
+    return {
+        "overall": overall,
+        "bullish_count": bull_count,
+        "bearish_count": bear_count,
+        "total": total,
+        "summary": f"{bull_count}/{total} Bullish · {bear_count}/{total} Bearish (Trendline + RSI)",
+        "items": items,
+    }
+
+
+def scan_timeframe_signals(
     symbol: str,
     timeframe: str,
     candles: List[Dict[str, Any]],
-    st_data: Dict[str, Any],
-    ema21_arr: List[Optional[float]],
-    vwap_arr: List[Optional[float]],
-    rsi_arr: List[Optional[float]],
-    is_intraday: bool,
     current_price: float,
     htf_bias: str = "NEUTRAL",
-    sniper_gate: Optional[Dict[str, Any]] = None,
-    pattern_info: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    htf_rsi: Optional[float] = None,
+    pattern_dir: str = "NEUTRAL",
+) -> Tuple[List[Dict[str, Any]], int]:
     """
-    Deterministic Server-Side Shared Signal Engine with STRICT >= 94% QUALITY GATE:
-    - Computes the EXACT SAME signal & daily UTC count (max 7/day) for EVERY USER globally
-      using confirmed closed candles (candles[:-1]).
-    - NEVER emits a signal below 94% setup confluence score! If no closed-candle setup reaches
-      >= 94% across all pillars (Trend/HTF + Candle + Retest + RSI/Vol + Structure + >3R),
-      returns clean STANDBY (has_active_signal=False, plan=None) — patiently waiting hours if needed.
+    Deterministic Closed-Candle Signal Scanner powered by TRENDLINE + RSI (ZERO VWAP / ZERO CHoCH-BOS):
+    - Primary Tier:   setup_score >= 85%
+    - Alternate Tier: 75% <= setup_score <= 84%
+    - Below 75%:      Rejected (never emitted!)
+    Returns (all_qualifying_signals, today_utc_primary_count).
     """
-    MIN_REQUIRED_SCORE = 94
     n = len(candles)
-    dirs = st_data.get("raw_dirs") or []
+    if n < 30:
+        return [], 0
+
+    is_intraday = timeframe in ("1m", "5m", "15m", "30m", "1h")
+    closes = [c["close"] for c in candles]
+    e21_arr = ema_series(closes, 21)
+    e50_arr = ema_series(closes, 50)
+    rsi_arr = rsi_series(closes, 14)
+    st_data = supertrend_calc(candles, period=10, multiplier=2.1 if is_intraday else 2.8)
     atrs = st_data.get("raw_atrs") or []
-    live_gate_score = int((sniper_gate or {}).get("confluence_score", 0))
-    missing_checks = [c["label"] for c in (sniper_gate or {}).get("checks", []) if not c.get("passed")]
-    pat_name = (pattern_info or {}).get("name", "Market Structure")
-    pat_dir = (pattern_info or {}).get("direction", "NEUTRAL")
-    pat_neck = (pattern_info or {}).get("neckline")
-
-    def _standby_payload(today_cnt: int) -> Dict[str, Any]:
-        return {
-            "has_active_signal": False,
-            "status": "NO_SIGNAL_BELOW_94",
-            "signal_id": f"{symbol}-{timeframe.upper()}-STANDBY",
-            "locked_at_utc": f"STANDBY · {live_gate_score}% < {MIN_REQUIRED_SCORE}% REQUIRED",
-            "locked_timestamp": candles[-2]["time"] if n >= 2 else 0,
-            "locked_price": None,
-            "setup_score": live_gate_score,
-            "min_required_score": MIN_REQUIRED_SCORE,
-            "watching_pattern": pat_name,
-            "watching_direction": pat_dir,
-            "watching_neckline": pat_neck,
-            "missing_checks": missing_checks,
-            "plan": None,
-            "progress": {"tp1Hit": False, "tp2Hit": False, "tp3Hit": False, "tp4Hit": False, "slHit": False, "status": "STANDBY"},
-            "daily_count": min(7, today_cnt),
-            "max_daily": 7,
-            "shared_for_all_users": True,
-        }
-
-    if n < 30 or len(dirs) != n:
-        return _standby_payload(0)
+    if len(atrs) != n:
+        return [], 0
 
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     today_ymd = (now_utc.year, now_utc.month, now_utc.day)
-    closed_end = n - 1  # Strictly closed candles only — zero repainting!
+    closed_end = n - 1  # Strictly closed bars so signals NEVER repaint!
 
     signals_found: List[Dict[str, Any]] = []
-    today_count = 0
+    today_primary_count = 0
     cooldown_until = 20
-    scan_start = max(20, closed_end - 80)
+    scan_start = max(20, closed_end - 75)
     i = scan_start
 
     while i < closed_end:
         if i < cooldown_until:
             i += 1
             continue
+
         atr_i = atrs[i]
-        e21 = ema21_arr[i]
-        vw = vwap_arr[i] if i < len(vwap_arr) else None
+        e21 = e21_arr[i]
+        e50 = e50_arr[i]
         r_i = rsi_arr[i]
-        if not atr_i or not e21 or r_i is None:
+        r_prev = rsi_arr[i - 1] if i > 0 else None
+        r_prev2 = rsi_arr[i - 2] if i > 1 else None
+        if not atr_i or not e21 or r_i is None or r_prev is None:
             i += 1
             continue
 
@@ -576,129 +761,175 @@ def compute_deterministic_shared_signal(
         is_bull = c["close"] > c["open"]
         is_bear = c["close"] < c["open"]
 
-        # Rolling average volume (last 20 closed bars)
-        vol_win = [candles[k].get("volume", 0.0) for k in range(max(0, i - 20), i)]
-        avg_vol = (sum(vol_win) / len(vol_win)) if vol_win else 0.0
-        vol_ok = (avg_vol <= 0) or (c.get("volume", 0.0) >= avg_vol * 1.15)
+        # Local rolling Outer Trendlines using closed bars up to i (no look-ahead!)
+        win_slice = candles[max(0, i - 36):i + 1]
+        p_hi, p_lo = _extract_pivots(win_slice, window=2)
+        up_tl = _best_outer_trendline(win_slice, p_hi, is_upper=True, atr_val=atr_i)
+        lo_tl = _best_outer_trendline(win_slice, p_lo, is_upper=False, atr_val=atr_i)
+        w_last = len(win_slice) - 1
 
-        # Prior 12-bar structure for breakout/retest & local S/R check
+        up_tl_y = (up_tl["p2"]["price"] + up_tl["slope"] * (w_last - up_tl["p2"]["idx"])) if up_tl else None
+        lo_tl_y = (lo_tl["p2"]["price"] + lo_tl["slope"] * (w_last - lo_tl["p2"]["idx"])) if lo_tl else None
+        up_slope = up_tl["slope"] if up_tl else 0.0
+        lo_slope = lo_tl["slope"] if lo_tl else 0.0
+
         prev12 = candles[max(0, i - 14):i - 1]
         prev_hi = max(b["high"] for b in prev12) if prev12 else c["high"]
         prev_lo = min(b["low"] for b in prev12) if prev12 else c["low"]
 
-        st_d = dirs[i]
-        st_flip_bull = (st_d == 1 and dirs[i - 1] == -1)
-        st_flip_bear = (st_d == -1 and dirs[i - 1] == 1)
+        vol_win = [candles[k].get("volume", 0.0) for k in range(max(0, i - 20), i)]
+        avg_vol = (sum(vol_win) / len(vol_win)) if vol_win else 0.0
+        vol_ok = (avg_vol <= 0) or (c.get("volume", 0.0) >= avg_vol * 1.05)
 
-        # Evaluate both BUY and SELL candidate quality scores (0-100%)
         best_side = None
         best_score = 0
+        best_reason = ""
 
         for cand_side in ("BUY", "SELL"):
             sc = 0
+            reasons_hit: List[str] = []
+
             if cand_side == "BUY":
-                # 1. Supertrend + EMA21 + VWAP + Higher-TF aligned (24 pts)
-                if st_d == 1 and c["close"] > e21:
-                    sc += 12
-                if vw is None or c["close"] >= vw:
-                    sc += 6
-                if htf_bias == "BULLISH":
-                    sc += 6
-                elif htf_bias == "NEUTRAL":
-                    sc += 3
+                # 1. TRENDLINE Direction + Touch / Breakout Retest (28 pts)
+                tl_rising = (lo_slope > 0) or (up_slope > 0)
+                tl_support_bounce = (lo_tl_y is not None) and (c["low"] <= lo_tl_y + atr_i * 0.75) and (c["close"] >= lo_tl_y - atr_i * 0.15)
+                tl_break_up = (up_tl_y is not None) and (up_slope < 0) and (c["close"] > up_tl_y) and (p1["close"] <= up_tl_y + atr_i * 0.35)
+                if tl_break_up:
+                    sc += 28
+                    reasons_hit.append("Resistance Trendline Breakout")
+                elif tl_rising and tl_support_bounce:
+                    sc += 28
+                    reasons_hit.append("Rising Support Trendline Bounce")
+                elif tl_support_bounce or tl_rising:
+                    sc += 20
+                    reasons_hit.append("Support Trendline Aligned")
+                elif c["low"] <= e21 * 1.0012 and c["close"] > e21:
+                    sc += 14
+                    reasons_hit.append("EMA21 Dynamic Trendline Bounce")
 
-                # 2. Strong Bullish Confirmation Candle: Engulfing, Pin Bar/Hammer, or Marubozu (20 pts)
-                engulf_bull = (p1["close"] < p1["open"]) and is_bull and c["close"] >= p1["open"] and c["open"] <= p1["close"] and c_body > abs(p1["close"] - p1["open"])
-                pin_bull = is_bull and (min(c["open"], c["close"]) - c["low"]) >= c_body * 1.8 and (c["high"] - c["close"]) <= c_rng * 0.25
-                maru_bull = is_bull and body_ratio >= 0.72 and c_body >= atr_i * 0.65
+                # 2. RSI (14) Momentum + RSI Slope + Higher-TF RSI (26 pts)
+                rsi_rising = r_i > r_prev and (r_prev2 is None or r_i >= r_prev2)
+                if 45 <= r_i <= 66 and rsi_rising:
+                    sc += 18
+                    reasons_hit.append(f"RSI({r_i:.0f}) Rising Bullish")
+                elif r_i < 45 and rsi_rising and r_i >= 30:
+                    sc += 16
+                    reasons_hit.append(f"RSI({r_i:.0f}) Oversold Reversal")
+                elif 44 <= r_i <= 68:
+                    sc += 10
+                if htf_rsi is None or htf_rsi >= 48:
+                    sc += 8
+                elif htf_rsi >= 42:
+                    sc += 4
+
+                # 3. Candlestick Confirmation (18 pts)
+                engulf_bull = (p1["close"] < p1["open"]) and is_bull and c["close"] >= p1["open"] and c["open"] <= p1["close"]
+                pin_bull = is_bull and (min(c["open"], c["close"]) - c["low"]) >= c_body * 1.5 and (c["high"] - c["close"]) <= c_rng * 0.32
+                maru_bull = is_bull and body_ratio >= 0.65 and c_body >= atr_i * 0.55
                 if engulf_bull or pin_bull or maru_bull:
-                    sc += 20
-                elif is_bull and body_ratio >= 0.55:
+                    sc += 18
+                    reasons_hit.append("Bullish Engulfing/Pin Candle" if (engulf_bull or pin_bull) else "Strong Bullish Candle")
+                elif is_bull and body_ratio >= 0.45:
                     sc += 10
 
-                # 3. Clean Pullback / Breakout & Retest (EMA21 / VWAP / Flip) (20 pts)
-                touched_ema_vwap = (c["low"] <= e21 * 1.0012 and c["close"] > e21) or (vw is not None and c["low"] <= vw * 1.0012 and c["close"] > vw)
-                retested_flip = (c["low"] <= prev_lo + atr_i * 0.65 and c["close"] > prev_lo) or st_flip_bull
-                if touched_ema_vwap and retested_flip:
-                    sc += 20
-                elif touched_ema_vwap or retested_flip:
-                    sc += 12
-
-                # 4. Clean RSI Momentum Room + Volume Confirmation (14 pts)
-                if 44 <= r_i <= 64:
-                    sc += 8
-                if vol_ok:
-                    sc += 6
-
-                # 5. Chart Structure / Higher-Low or Pattern Alignment (12 pts)
-                higher_low = min(b["low"] for b in candles[max(0, i - 4):i + 1]) >= prev_lo - atr_i * 0.25
-                if higher_low and (pat_dir == "BULLISH" or st_flip_bull):
-                    sc += 12
-                elif higher_low:
-                    sc += 6
-
-                # 6. Structural Room for >3.5R TP3 (not buying right into major overhead high) (10 pts)
-                room_up = prev_hi - c["close"]
-                if room_up >= atr_i * 1.6 or c["close"] > prev_hi:
-                    sc += 10
-            else:
-                # 1. Supertrend + EMA21 + VWAP + Higher-TF aligned (24 pts)
-                if st_d == -1 and c["close"] < e21:
-                    sc += 12
-                if vw is None or c["close"] <= vw:
-                    sc += 6
-                if htf_bias == "BEARISH":
-                    sc += 6
+                # 4. EMA21/50 + Higher-TF Trend (12 pts)
+                if c["close"] > e21 and (e50 is None or c["close"] >= e50 * 0.999):
+                    sc += 7
+                elif c["close"] > e21:
+                    sc += 4
+                if htf_bias == "BULLISH":
+                    sc += 5
                 elif htf_bias == "NEUTRAL":
                     sc += 3
 
-                # 2. Strong Bearish Confirmation Candle: Engulfing, Shooting Star/Pin Bar, or Marubozu (20 pts)
-                engulf_bear = (p1["close"] > p1["open"]) and is_bear and c["close"] <= p1["open"] and c["open"] >= p1["close"] and c_body > abs(p1["close"] - p1["open"])
-                pin_bear = is_bear and (c["high"] - max(c["open"], c["close"])) >= c_body * 1.8 and (c["close"] - c["low"]) <= c_rng * 0.25
-                maru_bear = is_bear and body_ratio >= 0.72 and c_body >= atr_i * 0.65
-                if engulf_bear or pin_bear or maru_bear:
-                    sc += 20
-                elif is_bear and body_ratio >= 0.55:
-                    sc += 10
+                # 5. Structure / Pattern & Volume (8 pts)
+                higher_low = min(b["low"] for b in candles[max(0, i - 4):i + 1]) >= prev_lo - atr_i * 0.3
+                if higher_low:
+                    sc += 4
+                if pattern_dir == "BULLISH" or vol_ok:
+                    sc += 4
 
-                # 3. Clean Pullback / Breakdown & Retest (EMA21 / VWAP / Flip) (20 pts)
-                touched_ema_vwap = (c["high"] >= e21 * 0.9988 and c["close"] < e21) or (vw is not None and c["high"] >= vw * 0.9988 and c["close"] < vw)
-                retested_flip = (c["high"] >= prev_hi - atr_i * 0.65 and c["close"] < prev_hi) or st_flip_bear
-                if touched_ema_vwap and retested_flip:
-                    sc += 20
-                elif touched_ema_vwap or retested_flip:
-                    sc += 12
-
-                # 4. Clean RSI Momentum Room + Volume Confirmation (14 pts)
-                if 36 <= r_i <= 56:
+                # 6. Structural Room for >3.5R TPs (8 pts)
+                if (prev_hi - c["close"]) >= atr_i * 1.4 or c["close"] > prev_hi:
                     sc += 8
-                if vol_ok:
-                    sc += 6
+            else:
+                # 1. TRENDLINE Direction + Touch / Breakdown Retest (28 pts)
+                tl_falling = (up_slope < 0) or (lo_slope < 0)
+                tl_res_reject = (up_tl_y is not None) and (c["high"] >= up_tl_y - atr_i * 0.75) and (c["close"] <= up_tl_y + atr_i * 0.15)
+                tl_break_dn = (lo_tl_y is not None) and (lo_slope > 0) and (c["close"] < lo_tl_y) and (p1["close"] >= lo_tl_y - atr_i * 0.35)
+                if tl_break_dn:
+                    sc += 28
+                    reasons_hit.append("Support Trendline Breakdown")
+                elif tl_falling and tl_res_reject:
+                    sc += 28
+                    reasons_hit.append("Falling Resistance Trendline Rejection")
+                elif tl_res_reject or tl_falling:
+                    sc += 20
+                    reasons_hit.append("Resistance Trendline Aligned")
+                elif c["high"] >= e21 * 0.9988 and c["close"] < e21:
+                    sc += 14
+                    reasons_hit.append("EMA21 Dynamic Trendline Rejection")
 
-                # 5. Chart Structure / Lower-High or Pattern Alignment (12 pts)
-                lower_high = max(b["high"] for b in candles[max(0, i - 4):i + 1]) <= prev_hi + atr_i * 0.25
-                if lower_high and (pat_dir == "BEARISH" or st_flip_bear):
-                    sc += 12
-                elif lower_high:
-                    sc += 6
-
-                # 6. Structural Room for >3.5R TP3 (not selling right into major floor) (10 pts)
-                room_dn = c["close"] - prev_lo
-                if room_dn >= atr_i * 1.6 or c["close"] < prev_lo:
+                # 2. RSI (14) Momentum + RSI Slope + Higher-TF RSI (26 pts)
+                rsi_falling = r_i < r_prev and (r_prev2 is None or r_i <= r_prev2)
+                if 34 <= r_i <= 55 and rsi_falling:
+                    sc += 18
+                    reasons_hit.append(f"RSI({r_i:.0f}) Falling Bearish")
+                elif r_i > 55 and rsi_falling and r_i <= 70:
+                    sc += 16
+                    reasons_hit.append(f"RSI({r_i:.0f}) Overbought Rejection")
+                elif 32 <= r_i <= 56:
                     sc += 10
+                if htf_rsi is None or htf_rsi <= 52:
+                    sc += 8
+                elif htf_rsi <= 58:
+                    sc += 4
+
+                # 3. Candlestick Confirmation (18 pts)
+                engulf_bear = (p1["close"] > p1["open"]) and is_bear and c["close"] <= p1["open"] and c["open"] >= p1["close"]
+                pin_bear = is_bear and (c["high"] - max(c["open"], c["close"])) >= c_body * 1.5 and (c["close"] - c["low"]) <= c_rng * 0.32
+                maru_bear = is_bear and body_ratio >= 0.65 and c_body >= atr_i * 0.55
+                if engulf_bear or pin_bear or maru_bear:
+                    sc += 18
+                    reasons_hit.append("Bearish Engulfing/Shooting Star" if (engulf_bear or pin_bear) else "Strong Bearish Candle")
+                elif is_bear and body_ratio >= 0.45:
+                    sc += 10
+
+                # 4. EMA21/50 + Higher-TF Trend (12 pts)
+                if c["close"] < e21 and (e50 is None or c["close"] <= e50 * 1.001):
+                    sc += 7
+                elif c["close"] < e21:
+                    sc += 4
+                if htf_bias == "BEARISH":
+                    sc += 5
+                elif htf_bias == "NEUTRAL":
+                    sc += 3
+
+                # 5. Structure / Pattern & Volume (8 pts)
+                lower_high = max(b["high"] for b in candles[max(0, i - 4):i + 1]) <= prev_hi + atr_i * 0.3
+                if lower_high:
+                    sc += 4
+                if pattern_dir == "BEARISH" or vol_ok:
+                    sc += 4
+
+                # 6. Structural Room for >3.5R TPs (8 pts)
+                if (c["close"] - prev_lo) >= atr_i * 1.4 or c["close"] < prev_lo:
+                    sc += 8
 
             if sc > best_score:
                 best_score = sc
                 best_side = cand_side
+                best_reason = " + ".join(reasons_hit[:3]) if reasons_hit else "Trendline + RSI Confluence"
 
-        # STRICT >= 94% QUALITY GATE — reject ANYTHING even 1% below 94%!
-        if best_score < MIN_REQUIRED_SCORE or not best_side:
+        # Tier Gate: Primary >= 85%, Alternate 75-84%, <75% rejected!
+        if best_score < 75 or not best_side:
             i += 1
             continue
 
+        tier = "PRIMARY" if best_score >= 85 else "ALTERNATE"
         dt_i = datetime.datetime.fromtimestamp(c["time"], datetime.timezone.utc)
         is_today = (dt_i.year, dt_i.month, dt_i.day) == today_ymd
-        if is_today and today_count >= 7:
+        if tier == "PRIMARY" and is_today and today_primary_count >= 7:
             i += 1
             continue
 
@@ -721,7 +952,6 @@ def compute_deterministic_shared_signal(
             tp3 = _r(entry_mid - risk * 3.5, current_price)
             tp4 = _r(entry_mid - risk * 4.6, current_price)
 
-        # Replay subsequent candles to track exact live hit status
         prog = {"tp1Hit": False, "tp2Hit": False, "tp3Hit": False, "tp4Hit": False, "slHit": False, "status": "ACTIVE"}
         done_idx = closed_end
         for j in range(i + 1, n):
@@ -769,29 +999,34 @@ def compute_deterministic_shared_signal(
                     done_idx = j
                     break
 
-        if is_today:
-            today_count += 1
+        if tier == "PRIMARY" and is_today:
+            today_primary_count += 1
 
         sig_id = f"{symbol}-{timeframe.upper()}-{dt_i.strftime('%m%d-%H%M')}"
+        tier_label = f"PRIMARY ({best_score}% >= 85%)" if tier == "PRIMARY" else f"ALTERNATE ({best_score}% · 75–84%)"
         signals_found.append({
             "has_active_signal": True,
+            "tier": tier,
+            "timeframe": timeframe,
             "status": prog["status"],
             "signal_id": sig_id,
             "locked_at_utc": dt_i.strftime("%b %d · %H:%M UTC"),
             "locked_timestamp": c["time"],
             "locked_price": entry_mid,
             "setup_score": best_score,
-            "min_required_score": MIN_REQUIRED_SCORE,
-            "watching_pattern": pat_name,
-            "watching_direction": pat_dir,
-            "watching_neckline": pat_neck,
-            "missing_checks": [],
+            "min_required_score": 85 if tier == "PRIMARY" else 75,
+            "rsi_at_entry": round(r_i, 1),
+            "reason_summary": best_reason,
             "progress": prog,
+            "bars_ago": closed_end - i,
             "plan": {
-                "title": f"A++ {timeframe.upper()} Sniper {side} ({best_score}% Setup · R:R 3.5:1)",
+                "title": f"{tier_label} · {timeframe.upper()} {side} (R:R 3.5:1)",
                 "side": side,
-                "strategy": "AUREUS 94%+ Sniper Gate (Shared Global Signal)",
-                "market_fit": f"Setup Score {best_score}% (>= 94% Verified) · Same Signal For All Users · Move SL to BE at TP1",
+                "tier": tier,
+                "timeframe": timeframe,
+                "setup_score": best_score,
+                "strategy": "AUREUS Trendline + RSI Sniper (Shared Global Signal)",
+                "market_fit": f"{best_reason} · Strict R:R > 3:1 · Move SL to BE at TP1",
                 "entry_zone": entry_zone,
                 "entry_mid": entry_mid,
                 "stop_loss": sl,
@@ -805,34 +1040,152 @@ def compute_deterministic_shared_signal(
                 "rr_tp4": 4.6,
                 "main_rr": 3.5,
                 "invalidation": f"{timeframe.upper()} candle close {'below' if side == 'BUY' else 'above'} {sl} invalidates this setup.",
-                "trigger": f"Confirmed at {dt_i.strftime('%H:%M UTC')} with {best_score}% confluence (>=94% gate). Book 35% at TP1 & move SL to Breakeven.",
+                "trigger": f"{best_reason} confirmed at {dt_i.strftime('%H:%M UTC')} (RSI {r_i:.1f}). Book 35% at TP1 & move SL to Breakeven.",
             },
         })
-        cooldown_until = done_idx + 2
-        i = done_idx + 2
+        cooldown_until = min(done_idx + 2, i + 4) if prog["status"] != "ACTIVE" else (i + 5)
+        i = cooldown_until
 
-    # ONLY return a currently ACTIVE >= 94% signal (never force a stale/stopped or sub-94% setup!)
-    active_sigs = [s for s in signals_found if s["progress"]["status"] == "ACTIVE"]
-    if active_sigs:
-        chosen = active_sigs[-1]
-        chosen["daily_count"] = min(7, today_count)
-        chosen["max_daily"] = 7
-        chosen["shared_for_all_users"] = True
-        return chosen
+    return signals_found, today_primary_count
 
-    # If a >=94% signal JUST completed TP3/TP4 within the last 6 bars, display the victory badge briefly; otherwise STANDBY!
-    recent_winners = [
-        s for s in signals_found
-        if s["progress"]["status"] == "COMPLETED" and (closed_end - max(0, next((idx for idx, c in enumerate(candles) if c["time"] == s["locked_timestamp"]), 0))) <= 24
+
+def compute_deterministic_shared_signal(
+    symbol: str,
+    timeframe: str,
+    candles: List[Dict[str, Any]],
+    current_price: float,
+    htf_bias: str = "NEUTRAL",
+    htf_rsi: Optional[float] = None,
+    sniper_gate: Optional[Dict[str, Any]] = None,
+    pattern_info: Optional[Dict[str, Any]] = None,
+    mtf_candles: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    mtf_trends: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Deterministic Global Shared Signal Bundle (Trendline + RSI driven):
+    - Primary Signal:   setup_score >= 85%
+    - Alternate Plan:   75% <= setup_score <= 84%
+    - All Signals List: Multiple qualifying signals (>= 75%) across active TF & MTF so user can choose ANY one!
+    """
+    live_gate_score = int((sniper_gate or {}).get("confluence_score", 0))
+    missing_checks = [c["label"] for c in (sniper_gate or {}).get("checks", []) if not c.get("passed")]
+    pat_name = (pattern_info or {}).get("name", "Market Structure")
+    pat_dir = (pattern_info or {}).get("direction", "NEUTRAL")
+    pat_neck = (pattern_info or {}).get("neckline")
+
+    # 1. Scan Active Timeframe
+    tf_sigs, today_primary_cnt = scan_timeframe_signals(
+        symbol=symbol,
+        timeframe=timeframe,
+        candles=candles,
+        current_price=current_price,
+        htf_bias=htf_bias,
+        htf_rsi=htf_rsi,
+        pattern_dir=pat_dir,
+    )
+
+    # Filter active or recently completed winning signals on active TF
+    usable_tf = [
+        s for s in tf_sigs
+        if s["progress"]["status"] == "ACTIVE" or (s["progress"]["status"] == "COMPLETED" and s.get("bars_ago", 99) <= 20)
     ]
-    if recent_winners:
-        chosen = recent_winners[-1]
-        chosen["daily_count"] = min(7, today_count)
-        chosen["max_daily"] = 7
-        chosen["shared_for_all_users"] = True
-        return chosen
 
-    return _standby_payload(today_count)
+    prim_tf = [s for s in usable_tf if s["tier"] == "PRIMARY"]
+    alt_tf = [s for s in usable_tf if s["tier"] == "ALTERNATE"]
+
+    # 2. Scan Multi-Timeframes (5m, 15m, 30m, 1h, 4h, 1d) so All Signals tab shows ALL multiple signals across TFs!
+    trend_lookup = {item["tf"]: item for item in (mtf_trends or {}).get("items", [])}
+    all_signals_map: Dict[str, Dict[str, Any]] = {}
+    for s in (prim_tf[-2:] + alt_tf[-2:]):
+        all_signals_map[s["signal_id"]] = s
+
+    scan_tfs = ["5m", "15m", "30m", "1h", "4h", "1d"]
+    if mtf_candles:
+        for mtf_k in scan_tfs:
+            if mtf_k == timeframe:
+                continue
+            mc = mtf_candles.get(mtf_k) or []
+            if len(mc) < 30:
+                continue
+            htf_key = "1h" if mtf_k in ("5m", "15m", "30m") else "1d"
+            htf_item = trend_lookup.get(htf_key) or {}
+            m_sigs, _ = scan_timeframe_signals(
+                symbol=symbol,
+                timeframe=mtf_k,
+                candles=mc,
+                current_price=current_price,
+                htf_bias=htf_item.get("trend", "NEUTRAL"),
+                htf_rsi=htf_item.get("rsi14"),
+                pattern_dir=htf_item.get("trend", "NEUTRAL"),
+            )
+            m_active = [s for s in m_sigs if s["progress"]["status"] == "ACTIVE"]
+            # Keep newest Primary and newest Alternate per timeframe so the list stays crisp & actionable
+            m_prim = [s for s in m_active if s["tier"] == "PRIMARY"]
+            m_alt = [s for s in m_active if s["tier"] == "ALTERNATE"]
+            for pick in (m_prim[-1:] + m_alt[-1:]):
+                all_signals_map[pick["signal_id"]] = pick
+
+    # Sort All Signals: Active first -> Primary (>=85%) first -> Highest Score -> Active TF first -> Most Recent
+    all_signals = sorted(
+        all_signals_map.values(),
+        key=lambda s: (
+            0 if s["progress"]["status"] == "ACTIVE" else 1,
+            0 if s["tier"] == "PRIMARY" else 1,
+            -s["setup_score"],
+            0 if s["timeframe"] == timeframe else 1,
+            -s["locked_timestamp"],
+        ),
+    )[:12]
+
+    # Pick Primary (>=85%) for active TF (or fallback to best active MTF Primary if active TF has none? Keep active TF primary crisp, and let user see MTF ones in All Signals!)
+    if prim_tf:
+        primary_sig = dict(prim_tf[-1])
+        primary_sig["daily_count"] = min(7, today_primary_cnt)
+        primary_sig["max_daily"] = 7
+        primary_sig["shared_for_all_users"] = True
+        primary_sig["watching_pattern"] = pat_name
+        primary_sig["watching_direction"] = pat_dir
+        primary_sig["watching_neckline"] = pat_neck
+        primary_sig["missing_checks"] = []
+    else:
+        primary_sig = {
+            "has_active_signal": False,
+            "tier": "STANDBY",
+            "timeframe": timeframe,
+            "status": "NO_PRIMARY_BELOW_85",
+            "signal_id": f"{symbol}-{timeframe.upper()}-STANDBY",
+            "locked_at_utc": f"STANDBY · {live_gate_score}% < 85% PRIMARY GATE",
+            "locked_timestamp": candles[-2]["time"] if len(candles) >= 2 else 0,
+            "locked_price": None,
+            "setup_score": live_gate_score,
+            "min_required_score": 85,
+            "watching_pattern": pat_name,
+            "watching_direction": pat_dir,
+            "watching_neckline": pat_neck,
+            "missing_checks": missing_checks,
+            "plan": None,
+            "progress": {"tp1Hit": False, "tp2Hit": False, "tp3Hit": False, "tp4Hit": False, "slHit": False, "status": "STANDBY"},
+            "daily_count": min(7, today_primary_cnt),
+            "max_daily": 7,
+            "shared_for_all_users": True,
+        }
+
+    # Pick Alternate Plan (75%-84% band) — prefer active TF alternate, else best active MTF alternate
+    alt_mtf = [s for s in all_signals if s["tier"] == "ALTERNATE" and s["progress"]["status"] == "ACTIVE"]
+    if alt_tf:
+        alternate_sig = dict(alt_tf[-1])
+        alternate_sig["daily_count"] = min(7, today_primary_cnt)
+        alternate_sig["max_daily"] = 7
+        alternate_sig["shared_for_all_users"] = True
+    elif alt_mtf:
+        alternate_sig = dict(alt_mtf[0])
+        alternate_sig["daily_count"] = min(7, today_primary_cnt)
+        alternate_sig["max_daily"] = 7
+        alternate_sig["shared_for_all_users"] = True
+    else:
+        alternate_sig = None
+
+    return primary_sig, alternate_sig, all_signals
 
 
 def bollinger_calc(closes: List[float], period: int = 20, mult: float = 2.0) -> Dict[str, Optional[float]]:
@@ -1204,6 +1557,7 @@ def analyze_market(
     news: Dict[str, Any],
     mode: str = "swing",
     anchor_1h_candles: Optional[List[Dict[str, Any]]] = None,
+    mtf_candles: Optional[Dict[str, List[Dict[str, Any]]]] = None,
 ) -> Dict[str, Any]:
     if not candles:
         return {"error": f"No candle data available for {symbol} on {exchange} ({market})."}
@@ -1327,50 +1681,43 @@ def analyze_market(
 
     news_score = float(news.get("sentiment_score", 0.0))
 
+    # Compute Outer-Envelope Trendline Context (core driver — NO VWAP / NO CHoCH-BOS dependency!)
+    trendline_ctx = analyze_trendline_context(candles, atr_val, is_intraday=is_intraday)
+    rsi_prev = rsi_arr[-2] if len(rsi_arr) >= 2 else rsi_val
+    rsi_rising = (rsi_val is not None and rsi_prev is not None and rsi_val > rsi_prev)
+
     if is_intraday:
-        # Intraday GG-Pro Scalping Trend (45%): Supertrend + EMA 9/21/50 + VWAP + 1H Anchor
+        # Intraday Trendline + EMA + 1H Anchor (45%) — ZERO VWAP dependency!
         tech_score = 0.0
-        if st_data["direction"] != 0:
-            tech_score += 28 if st_data["direction"] == 1 else -28
+        tech_score += trendline_ctx["score"] * 0.72  # up to +-43 from outer trendlines
         if ema9 and ema21:
             tech_score += 18 if current_price > ema9 > ema21 else (-18 if current_price < ema9 < ema21 else (7 if current_price > ema21 else -7))
         if ema50:
             tech_score += 14 if current_price > ema50 else -14
-        if vwap_val:
-            tech_score += 18 if current_price > vwap_val else -18
         if ema20_1h and ema50_1h:
             if current_price > ema20_1h > ema50_1h:
-                tech_score += 22
+                tech_score += 25
             elif current_price < ema20_1h < ema50_1h:
-                tech_score -= 22
+                tech_score -= 25
             else:
-                tech_score += 10 if current_price > ema20_1h else -10
+                tech_score += 12 if current_price > ema20_1h else -12
         tech_score = max(-100.0, min(100.0, tech_score))
 
-        # Intraday / 15m Scalping Momentum (25%): Fast RSI + MACD + Stoch RSI + 1H RSI
+        # Pure RSI (14) Momentum + RSI Slope + 1H RSI (25%) — ZERO MACD / ZERO Stoch RSI!
         mom_score = 0.0
         if rsi_val is not None:
-            if rsi_val >= 56:
-                mom_score += 32
-            elif rsi_val >= 50:
-                mom_score += 12
-            elif rsi_val <= 44:
-                mom_score -= 32
-            else:
-                mom_score -= 12
-        if macd_val["histogram"] is not None:
-            mom_score += 28 if macd_val["histogram"] > 0 else -28
-        if stoch_k is not None and stoch_d is not None:
-            if stoch_k > stoch_d and stoch_k < 80:
-                mom_score += 24
-            elif stoch_k < stoch_d and stoch_k > 20:
-                mom_score -= 24
-            elif stoch_k <= 20:
-                mom_score += 14
-            elif stoch_k >= 80:
-                mom_score -= 14
+            if rsi_val >= 58:
+                mom_score += 48
+            elif rsi_val >= 51:
+                mom_score += 22
+            elif rsi_val <= 42:
+                mom_score -= 48
+            elif rsi_val <= 49:
+                mom_score -= 22
+            if rsi_prev is not None:
+                mom_score += 22 if rsi_val > rsi_prev else (-22 if rsi_val < rsi_prev else 0)
         if rsi_1h is not None:
-            mom_score += 16 if rsi_1h >= 52 else (-16 if rsi_1h <= 48 else 0)
+            mom_score += 30 if rsi_1h >= 53 else (-30 if rsi_1h <= 47 else (10 if rsi_1h >= 50 else -10))
         mom_score = max(-100.0, min(100.0, mom_score))
 
         weights = {"technical": 0.45, "momentum": 0.25, "macro_derivatives": 0.15, "news_sentiment": 0.15}
@@ -1381,40 +1728,37 @@ def analyze_market(
             + news_score * 0.15
         )
     else:
-        # Swing Technical Trend (40%): TF EMA 20/50/200 + Daily EMA 20/50/200
+        # Swing Trendline + EMA + Daily Anchor (40%)
         tech_score = 0.0
+        tech_score += trendline_ctx["score"] * 0.65
         if ema20:
-            tech_score += 20 if current_price > ema20 else -20
+            tech_score += 18 if current_price > ema20 else -18
         if ema50:
-            tech_score += 20 if current_price > ema50 else -20
-        if ema200:
-            tech_score += 15 if current_price > ema200 else -15
+            tech_score += 18 if current_price > ema50 else -18
         if ema20_d and ema50_d:
             if current_price > ema20_d > ema50_d:
-                tech_score += 30
+                tech_score += 28
             elif current_price < ema20_d < ema50_d:
-                tech_score -= 30
+                tech_score -= 28
             else:
                 tech_score += 10 if current_price > ema20_d else -10
-        if ema200_d:
-            tech_score += 15 if current_price > ema200_d else -15
         tech_score = max(-100.0, min(100.0, tech_score))
 
-        # Swing Momentum (20%)
+        # Pure RSI (14) + Daily RSI Momentum (20%)
         mom_score = 0.0
         if rsi_val is not None:
             if rsi_val >= 58:
-                mom_score += 45
-            elif rsi_val >= 50:
-                mom_score += 15
+                mom_score += 50
+            elif rsi_val >= 51:
+                mom_score += 22
             elif rsi_val <= 42:
-                mom_score -= 45
-            else:
-                mom_score -= 15
-        if macd_val["histogram"] is not None:
-            mom_score += 35 if macd_val["histogram"] > 0 else -35
+                mom_score -= 50
+            elif rsi_val <= 49:
+                mom_score -= 22
+            if rsi_prev is not None:
+                mom_score += 20 if rsi_val > rsi_prev else (-20 if rsi_val < rsi_prev else 0)
         if rsi_d is not None:
-            mom_score += 20 if rsi_d >= 52 else (-20 if rsi_d <= 48 else 0)
+            mom_score += 30 if rsi_d >= 52 else (-30 if rsi_d <= 48 else 0)
         mom_score = max(-100.0, min(100.0, mom_score))
 
         weights = {"technical": 0.40, "momentum": 0.20, "macro_derivatives": 0.20, "news_sentiment": 0.20}
@@ -1430,23 +1774,23 @@ def analyze_market(
     if composite <= -18:
         bias = "BEARISH"
         action_summary = (
-            "INTRADAY SELL BIAS (Short Bounces at Intraday R1 / VWAP)"
+            "INTRADAY SELL BIAS (Short Resistance Trendline Rejections + Bearish RSI)"
             if is_intraday
-            else "SELL / SHORT BIAS (Sell Rallies into Resistance)"
+            else "SELL / SHORT BIAS (Sell Resistance Trendline Rejections + Bearish RSI)"
         )
     elif composite >= 18:
         bias = "BULLISH"
         action_summary = (
-            "INTRADAY BUY BIAS (Long Pullbacks at Intraday S1 / VWAP)"
+            "INTRADAY BUY BIAS (Long Support Trendline Pullbacks + Bullish RSI)"
             if is_intraday
-            else "BUY / LONG BIAS (Buy Pullbacks to Support)"
+            else "BUY / LONG BIAS (Buy Support Trendline Pullbacks + Bullish RSI)"
         )
     else:
         bias = "NEUTRAL"
         action_summary = (
-            "INTRADAY RANGE (Scalp S1–R1 Extremes or Wait for Session Break)"
+            "INTRADAY RANGE (Watch Outer Trendline Break & Retest + RSI Turn)"
             if is_intraday
-            else "NEUTRAL / RANGE (Trade Extremes or Wait for Breakout)"
+            else "NEUTRAL / RANGE (Trade Trendline Extremes or Wait for Breakout)"
         )
 
     confidence = int(min(94, max(45, round(50 + abs(composite) * 0.45))))
@@ -1713,19 +2057,19 @@ def analyze_market(
     reasons = []
     if is_intraday:
         reasons.append(f"Session: {intraday_ctx['session']['session_name']} ({intraday_ctx['session']['quality']}) — {intraday_ctx['session']['advice']}")
-        if vwap_val:
-            reasons.append(f"Intraday VWAP: Price ({_r(current_price, current_price)}) is {intraday_ctx['vwap_bias']} ({_r(vwap_val, current_price)}).")
+        reasons.append(f"Outer Trendlines ({timeframe.upper()}): {trendline_ctx['direction']} ({trendline_ctx['detail']}).")
         if ema20_1h and ema50_1h:
             pos1h = "above" if current_price > ema20_1h else "below"
-            reasons.append(f"1H Intraday Anchor: Price trades {pos1h} 1H EMA20 ({_r(ema20_1h, current_price)}) & EMA50 ({_r(ema50_1h, current_price)}).")
+            reasons.append(f"1H Anchor Trend: Price trades {pos1h} 1H EMA20 ({_r(ema20_1h, current_price)}) & EMA50 ({_r(ema50_1h, current_price)}).")
         if rsi_val is not None:
-            reasons.append(f"Fast Momentum: {timeframe.upper()} RSI(14) at {rsi_val} (1H RSI: {rsi_1h}) · Supertrend: {'BULL' if st_data.get('direction') == 1 else 'BEAR'}.")
+            reasons.append(f"RSI Momentum: {timeframe.upper()} RSI(14) at {rsi_val} ({'Rising' if rsi_rising else 'Falling'}) · 1H RSI: {rsi_1h}.")
     else:
+        reasons.append(f"Outer Trendlines ({timeframe.upper()}): {trendline_ctx['direction']} ({trendline_ctx['detail']}).")
         if ema20_d and ema50_d:
             pos = "below" if current_price < ema20_d else "above"
             reasons.append(f"Daily Trend: Price ({_r(current_price, current_price)}) trades {pos} Daily EMA20 ({_r(ema20_d, current_price)}) & EMA50 ({_r(ema50_d, current_price)}).")
         if rsi_val is not None:
-            reasons.append(f"Momentum: {timeframe.upper()} RSI(14) at {rsi_val} (Daily RSI: {rsi_d}) · Supertrend: {'BULL' if st_data.get('direction') == 1 else 'BEAR'}.")
+            reasons.append(f"RSI Momentum: {timeframe.upper()} RSI(14) at {rsi_val} ({'Rising' if rsi_rising else 'Falling'}) · Daily RSI: {rsi_d}.")
         if is_gold and macro.get("notes"):
             reasons.extend(macro["notes"][:2])
 
@@ -1745,7 +2089,7 @@ def analyze_market(
         is_intraday=is_intraday,
     )
 
-    # Full 30+ Candlestick Patterns, Breakout & Retest, Multi-TF Demand/Supply/FVG & Strict >=94% Sniper Gate
+    # Full 30+ Candlestick Patterns, Trendline Breakout & Retest, MTF Demand/Supply & Trendline+RSI Gate (85%+ Primary / 75-84% Alternate)
     candle_pats = detect_candlestick_patterns(candles, lookback=10)
     piv_recent = candles[-80:] if len(candles) > 80 else candles
     piv_h, piv_l = _extract_pivots(piv_recent, window=3 if is_intraday else 4)
@@ -1757,6 +2101,7 @@ def analyze_market(
         "d1": detect_supply_demand_and_fvg(daily_candles, "1D"),
     }
 
+    htf_rsi_val = rsi_1h if is_intraday else rsi_d
     sniper_gate = evaluate_sniper_confluence(
         bias=bias,
         pattern_info=pattern_data.get("pattern", {}),
@@ -1766,7 +2111,16 @@ def analyze_market(
         supertrend_dir="BULL" if st_data.get("direction") == 1 else "BEAR",
         main_rr=primary_plan.get("rr_tp3", 3.5),
         validator_score=validator.get("score", 65),
+        trendline_info=trendline_ctx,
+        rsi_info={"rsi": rsi_val, "htf_rsi": htf_rsi_val, "rising": rsi_rising},
     )
+
+    # Compute Multi-Timeframe Trends (Daily, 4H, 1H, 30m, 15m, 5m) powered by Trendline + RSI
+    effective_mtf = dict(mtf_candles or {})
+    effective_mtf.setdefault(timeframe, candles)
+    effective_mtf.setdefault("1h", anchor_1h)
+    effective_mtf.setdefault("1d", daily_candles)
+    mtf_trends = compute_mtf_trends(effective_mtf, current_price)
 
     # Compute Higher-TF directional bias (1H for Intraday, 1D for Swing)
     htf_bias = "NEUTRAL"
@@ -1781,22 +2135,21 @@ def analyze_market(
         elif current_price < ema20_d and ema20_d < ema50_d:
             htf_bias = "BEARISH"
 
-    # Compute SINGLE Deterministic Shared Signal (strict >= 94% gate — NO signal emitted below 94%!)
-    shared_signal = compute_deterministic_shared_signal(
+    # Compute Deterministic Global Signals: Primary (>=85%), Alternate (75-84%), and All Multiple Signals List!
+    shared_signal, alternate_signal, all_signals = compute_deterministic_shared_signal(
         symbol=symbol.upper(),
         timeframe=timeframe,
         candles=candles,
-        st_data=st_data,
-        ema21_arr=e21_arr,
-        vwap_arr=vwap_arr,
-        rsi_arr=rsi_arr,
-        is_intraday=is_intraday,
         current_price=current_price,
         htf_bias=htf_bias,
+        htf_rsi=htf_rsi_val,
         sniper_gate=sniper_gate,
         pattern_info=pattern_data.get("pattern", {}),
+        mtf_candles=effective_mtf,
+        mtf_trends=mtf_trends,
     )
     official_plan = shared_signal["plan"]
+    alternate_plan = alternate_signal["plan"] if alternate_signal else None
 
     # Merge top candlestick confirmation markers onto the chart cleanly
     if candle_pats.get("markers"):
@@ -1880,8 +2233,13 @@ def analyze_market(
         "projected_highs": projected_highs,
         "plans": {
             "primary": official_plan,
+            "alternate": alternate_plan,
         },
         "shared_signal": shared_signal,
+        "alternate_signal": alternate_signal,
+        "all_signals": all_signals,
+        "mtf_trends": mtf_trends,
+        "trendline_context": trendline_ctx,
         "patterns": pattern_data,
         "validator": validator,
         "sniper": {
