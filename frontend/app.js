@@ -1119,12 +1119,16 @@ function renderSignalAndPlan(a) {
     }
   }
 
-  // Update All Signals tab count & render tabs cleanly
+  // Update All Signals & Hit TPs (3+) tab counts & render tabs cleanly
   const allSigs = Array.isArray(a.all_signals) ? a.all_signals : [];
+  const topHitSigs = Array.isArray(a.top_hit_tp_signals) ? a.top_hit_tp_signals : [];
   const cntEl = document.getElementById("allSignalsCount");
   if (cntEl) cntEl.textContent = String(allSigs.length);
+  const hitCntEl = document.getElementById("hitTpsCount");
+  if (hitCntEl) hitCntEl.textContent = String(topHitSigs.length);
 
   renderAllSignalsTab(a);
+  renderHitTpsTab(a);
   renderMtfTrendsTab(a);
   syncSignalTabVisibility();
 
@@ -1260,13 +1264,83 @@ function renderSignalAndPlan(a) {
 function syncSignalTabVisibility() {
   const planPane = document.getElementById("signalPlanTabPane");
   const allPane = document.getElementById("allSignalsTabPane");
+  const hitPane = document.getElementById("hitTpsTabPane");
   const trendsPane = document.getElementById("mtfTrendsTabPane");
   const tab = state.activeSignalTab;
-  if (planPane) planPane.classList.toggle("hidden", tab === "all" || tab === "trends");
+  if (planPane) planPane.classList.toggle("hidden", tab === "all" || tab === "hittps" || tab === "trends");
   if (allPane) allPane.classList.toggle("hidden", tab !== "all");
+  if (hitPane) hitPane.classList.toggle("hidden", tab !== "hittps");
   if (trendsPane) trendsPane.classList.toggle("hidden", tab !== "trends");
   document.querySelectorAll("#signalTabs .signal-tab-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === tab);
+  });
+}
+
+function getTpHitCount(s) {
+  if (!s) return 0;
+  if (typeof s.tp_hits_count === "number") return s.tp_hits_count;
+  const pr = s.progress || {};
+  return (pr.tp1Hit ? 1 : 0) + (pr.tp2Hit ? 1 : 0) + (pr.tp3Hit ? 1 : 0) + (pr.tp4Hit ? 1 : 0);
+}
+
+function buildSignalChoiceCardHtml(s, dec, activeSig) {
+  const p = s.plan;
+  const pr = s.progress || {};
+  const hits = getTpHitCount(s);
+  const isSelected = activeSig && activeSig.signal_id === s.signal_id;
+  const tierCls = s.tier === "PRIMARY" ? "tag-green" : "tag-gold";
+  const tierTxt = s.tier === "PRIMARY" ? `PRIMARY ${s.setup_score}%` : `ALT ${s.setup_score}%`;
+
+  let ticksHtml = `<span class="tp-ticks-badge zero mono">0/4 TPs</span>`;
+  if (hits > 0) {
+    const ticks = "✓".repeat(hits);
+    const almostLbl = (hits === 2 && s.almost_3_tps) ? " · ALMOST 3" : "";
+    ticksHtml = `<span class="tp-ticks-badge ${almostLbl ? "almost" : ""} mono" title="${hits} of 4 TPs hit">${ticks} ${hits}/4${almostLbl}</span>`;
+  }
+
+  return `
+    <div class="sig-choice-card ${isSelected ? "selected" : ""}">
+      <div class="sig-choice-top">
+        ${ticksHtml}
+        <span class="plan-side-badge ${p.side}" style="font-size:10px; padding:2px 7px;">${p.side}</span>
+        <span class="tag tag-cyan mono">${s.timeframe.toUpperCase()}</span>
+        <span class="tag ${tierCls} mono" style="margin-left:auto;">${tierTxt}</span>
+      </div>
+      <div class="tp-dot-strip">
+        <span class="tp-dot ${pr.tp1Hit ? "hit" : ""}">TP1 ${pr.tp1Hit ? "✓" : ""} $${fmtPrice(p.tp1, dec)}</span>
+        <span class="tp-dot ${pr.tp2Hit ? "hit" : ""}">TP2 ${pr.tp2Hit ? "✓" : ""} $${fmtPrice(p.tp2, dec)}</span>
+        <span class="tp-dot ${pr.tp3Hit ? "hit" : ""}">TP3 ${pr.tp3Hit ? "✓" : ""} $${fmtPrice(p.tp3, dec)}</span>
+        ${p.tp4 ? `<span class="tp-dot ${pr.tp4Hit ? "hit" : ""}">TP4 ${pr.tp4Hit ? "✓" : ""} $${fmtPrice(p.tp4, dec)}</span>` : ""}
+      </div>
+      <div class="sig-choice-levels mono">
+        <div><span style="color:var(--text-muted)">ENTRY:</span> $${fmtPrice(p.entry_mid, dec)}</div>
+        <div class="text-red"><span>SL:</span> $${fmtPrice(p.stop_loss, dec)}</div>
+        <div class="text-gold"><span>SCORE:</span> ${s.setup_score}%</div>
+      </div>
+      <div class="sig-choice-foot">
+        <span>${s.reason_summary || "Trendline + RSI"} · ${s.locked_at_utc}</span>
+        <button type="button" class="${isSelected ? "btn-gold" : "mini-btn"} select-sig-btn" data-sig-id="${s.signal_id}">
+          ${isSelected ? "📌 Pinned in Primary" : "Select & Pin"}
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function wireSelectPinButtons(containerEl, pool) {
+  containerEl.querySelectorAll(".select-sig-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const picked = pool.find((s) => s.signal_id === btn.dataset.sigId);
+      if (!picked) return;
+      setPinnedPrimarySignal(picked);
+      state.selectedSignalId = picked.signal_id;
+      state.activeSignalTab = "primary";
+      if (state.data?.analysis) {
+        renderSignalAndPlan(state.data.analysis);
+        renderChartOverlays();
+        updateLiveGauge(lastCandle?.close || state.data.analysis.current_price);
+      }
+    });
   });
 }
 
@@ -1282,50 +1356,54 @@ function renderAllSignalsTab(a) {
     return;
   }
 
-  listEl.innerHTML = sigs.map((s) => {
-    const p = s.plan;
-    const isSelected = activeSig && activeSig.signal_id === s.signal_id;
-    const tierCls = s.tier === "PRIMARY" ? "tag-green" : "tag-gold";
-    const tierTxt = s.tier === "PRIMARY" ? `PRIMARY ${s.setup_score}%` : `ALT ${s.setup_score}%`;
-    const statusTxt = s.progress?.tp3Hit ? "TP3 HIT" : (s.progress?.tp1Hit ? "TP1 HIT" : s.progress?.status || "ACTIVE");
-    return `
-      <div class="sig-choice-card ${isSelected ? "selected" : ""}">
-        <div class="sig-choice-top">
-          <span class="plan-side-badge ${p.side}" style="font-size:10px; padding:2px 7px;">${p.side}</span>
-          <span class="tag tag-cyan mono">${s.timeframe.toUpperCase()}</span>
-          <span class="tag ${tierCls} mono">${tierTxt}</span>
-          <span class="tag mono" style="margin-left:auto;">${statusTxt}</span>
-        </div>
-        <div class="sig-choice-levels mono">
-          <div><span style="color:var(--text-muted)">ENTRY:</span> $${fmtPrice(p.entry_mid, dec)}</div>
-          <div class="text-red"><span>SL:</span> $${fmtPrice(p.stop_loss, dec)}</div>
-          <div class="text-green"><span>TP3:</span> $${fmtPrice(p.tp3, dec)}</div>
-        </div>
-        <div class="sig-choice-foot">
-          <span>${s.reason_summary || "Trendline + RSI"} · ${s.locked_at_utc}</span>
-          <button type="button" class="${isSelected ? "btn-gold" : "mini-btn"} select-sig-btn" data-sig-id="${s.signal_id}">
-            ${isSelected ? "📌 Pinned in Primary" : "Select & Pin"}
-          </button>
-        </div>
-      </div>
-    `;
-  }).join("");
+  // Separate Open (0 TP hits) from Hit-TP signals (1–4 TP hits, ordered by most ticks first)
+  const openSigs = sigs.filter((s) => getTpHitCount(s) === 0);
+  const hitSigs = sigs.filter((s) => getTpHitCount(s) > 0).sort((x, y) => getTpHitCount(y) - getTpHitCount(x));
 
-  listEl.querySelectorAll(".select-sig-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const picked = sigs.find((s) => s.signal_id === btn.dataset.sigId);
-      if (!picked) return;
-      // Pin the user's newly selected signal in the main Primary tab until they select another!
-      setPinnedPrimarySignal(picked);
-      state.selectedSignalId = picked.signal_id;
-      state.activeSignalTab = "primary";
-      if (state.data?.analysis) {
-        renderSignalAndPlan(state.data.analysis);
-        renderChartOverlays();
-        updateLiveGauge(lastCandle?.close || state.data.analysis.current_price);
-      }
-    });
-  });
+  let html = "";
+  if (openSigs.length) {
+    html += `<div class="sig-group-label text-cyan"><span>ACTIVE OPEN SIGNALS (0 TPs HIT)</span><span class="mono">${openSigs.length}</span></div>`;
+    html += openSigs.map((s) => buildSignalChoiceCardHtml(s, dec, activeSig)).join("");
+  }
+  if (hitSigs.length) {
+    html += `<div class="sig-group-label text-green" style="margin-top:6px;"><span>TP-HIT SIGNALS (✓ PER TP HIT)</span><span class="mono">${hitSigs.length}</span></div>`;
+    html += hitSigs.map((s) => buildSignalChoiceCardHtml(s, dec, activeSig)).join("");
+  }
+
+  listEl.innerHTML = html;
+  wireSelectPinButtons(listEl, sigs);
+}
+
+function renderHitTpsTab(a) {
+  const listEl = document.getElementById("hitTpsList");
+  if (!listEl) return;
+  const dec = a.price_decimals ?? 2;
+  const allHit = Array.isArray(a.hit_tp_signals) ? a.hit_tp_signals : [];
+  const top3 = Array.isArray(a.top_hit_tp_signals) ? a.top_hit_tp_signals : [];
+  const topIds = new Set(top3.map((s) => s.signal_id));
+  const otherHits = allHit.filter((s) => !topIds.has(s.signal_id));
+  const activeSig = getOrPinPrimarySignal(a);
+
+  if (!allHit.length) {
+    listEl.innerHTML = `<div class="alert-empty">No signals have hit TPs yet in the current scan window. Signals hitting TP1–TP4 will automatically appear here with ✓✓✓✓ ticks!</div>`;
+    return;
+  }
+
+  let html = "";
+  html += `<div class="sig-group-label text-green"><span>&#127942; 3+ &amp; ALMOST 3 HIT TPs (✓✓✓ / ✓✓✓✓)</span><span class="mono">${top3.length}</span></div>`;
+  if (top3.length) {
+    html += top3.map((s) => buildSignalChoiceCardHtml(s, dec, activeSig)).join("");
+  } else {
+    html += `<div class="alert-empty">No signal has reached 3+ (or Almost 3) TPs yet — tracking 1–2 TP hits below.</div>`;
+  }
+
+  if (otherHits.length) {
+    html += `<div class="sig-group-label text-gold" style="margin-top:8px;"><span>1–2 HIT TPs IN PROGRESS (✓ / ✓✓)</span><span class="mono">${otherHits.length}</span></div>`;
+    html += otherHits.map((s) => buildSignalChoiceCardHtml(s, dec, activeSig)).join("");
+  }
+
+  listEl.innerHTML = html;
+  wireSelectPinButtons(listEl, allHit);
 }
 
 function renderMtfTrendsTab(a) {

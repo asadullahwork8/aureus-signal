@@ -1002,6 +1002,15 @@ def scan_timeframe_signals(
         if tier == "PRIMARY" and is_today:
             today_primary_count += 1
 
+        tp_hits_count = int(prog["tp1Hit"]) + int(prog["tp2Hit"]) + int(prog["tp3Hit"]) + int(prog["tp4Hit"])
+        tp_ticks = "✓" * tp_hits_count
+        # "Almost 3 TPs": either >= 3 TPs already hit, OR 2 TPs hit and live price is within 0.45% of TP3
+        dist_to_tp3_pct = (abs(tp3 - current_price) / max(current_price, 1e-6)) * 100.0
+        approaching_tp3 = (current_price < tp3) if side == "BUY" else (current_price > tp3)
+        almost_3_tps = (tp_hits_count >= 3) or (
+            prog["tp2Hit"] and not prog["slHit"] and prog["status"] == "ACTIVE" and approaching_tp3 and dist_to_tp3_pct <= 0.45
+        )
+
         sig_id = f"{symbol}-{timeframe.upper()}-{dt_i.strftime('%m%d-%H%M')}"
         tier_label = f"PRIMARY ({best_score}% >= 85%)" if tier == "PRIMARY" else f"ALTERNATE ({best_score}% · 75–84%)"
         signals_found.append({
@@ -1018,6 +1027,9 @@ def scan_timeframe_signals(
             "rsi_at_entry": round(r_i, 1),
             "reason_summary": best_reason,
             "progress": prog,
+            "tp_hits_count": tp_hits_count,
+            "tp_ticks": tp_ticks,
+            "almost_3_tps": almost_3_tps,
             "bars_ago": closed_end - i,
             "plan": {
                 "title": f"{tier_label} · {timeframe.upper()} {side} (R:R 3.5:1)",
@@ -1093,11 +1105,16 @@ def compute_deterministic_shared_signal(
     prim_tf = [s for s in usable_tf if s["tier"] == "PRIMARY"]
     alt_tf = [s for s in usable_tf if s["tier"] == "ALTERNATE"]
 
-    # 2. Scan Multi-Timeframes (5m, 15m, 30m, 1h, 4h, 1d) so All Signals tab shows ALL multiple signals across TFs!
+    # 2. Scan Multi-Timeframes (5m, 15m, 30m, 1h, 4h, 1d) for BOTH active signals AND TP-hit winners!
     trend_lookup = {item["tf"]: item for item in (mtf_trends or {}).get("items", [])}
     all_signals_map: Dict[str, Dict[str, Any]] = {}
+    hit_tp_map: Dict[str, Dict[str, Any]] = {}
+
     for s in (prim_tf[-2:] + alt_tf[-2:]):
         all_signals_map[s["signal_id"]] = s
+    for s in tf_sigs:
+        if s.get("tp_hits_count", 0) >= 1:
+            hit_tp_map[s["signal_id"]] = s
 
     scan_tfs = ["5m", "15m", "30m", "1h", "4h", "1d"]
     if mtf_candles:
@@ -1119,11 +1136,14 @@ def compute_deterministic_shared_signal(
                 pattern_dir=htf_item.get("trend", "NEUTRAL"),
             )
             m_active = [s for s in m_sigs if s["progress"]["status"] == "ACTIVE"]
-            # Keep newest Primary and newest Alternate per timeframe so the list stays crisp & actionable
             m_prim = [s for s in m_active if s["tier"] == "PRIMARY"]
             m_alt = [s for s in m_active if s["tier"] == "ALTERNATE"]
             for pick in (m_prim[-1:] + m_alt[-1:]):
                 all_signals_map[pick["signal_id"]] = pick
+            # Also collect all TP-hit winners (especially 3/4 & 4/4 TP hits!) across timeframes
+            for hs in m_sigs:
+                if hs.get("tp_hits_count", 0) >= 1:
+                    hit_tp_map[hs["signal_id"]] = hs
 
     # Sort All Signals: Active first -> Primary (>=85%) first -> Highest Score -> Active TF first -> Most Recent
     all_signals = sorted(
@@ -1136,6 +1156,23 @@ def compute_deterministic_shared_signal(
             -s["locked_timestamp"],
         ),
     )[:12]
+
+    # Sort ALL TP-Hit signals by most TPs hit first (4/4 -> 3/4 -> 2/4 -> 1/4), then highest accuracy, then newest
+    hit_tp_signals = sorted(
+        hit_tp_map.values(),
+        key=lambda s: (
+            -s.get("tp_hits_count", 0),
+            0 if s.get("almost_3_tps") else 1,
+            -s["setup_score"],
+            -s["locked_timestamp"],
+        ),
+    )[:16]
+
+    # Dedicated list for signals with 3+ hit TPs (4/4 & 3/4) or Almost 3 hit TPs!
+    top_hit_tp_signals = [
+        s for s in hit_tp_signals
+        if s.get("tp_hits_count", 0) >= 3 or s.get("almost_3_tps")
+    ]
 
     # Pick the #1 HIGHEST-ACCURACY Primary (>=85%) signal across ALL qualifying signals!
     prim_all = [s for s in all_signals if s["tier"] == "PRIMARY"]
@@ -1181,7 +1218,7 @@ def compute_deterministic_shared_signal(
     else:
         alternate_sig = None
 
-    return primary_sig, alternate_sig, all_signals
+    return primary_sig, alternate_sig, all_signals, hit_tp_signals, top_hit_tp_signals
 
 
 def bollinger_calc(closes: List[float], period: int = 20, mult: float = 2.0) -> Dict[str, Optional[float]]:
@@ -2131,8 +2168,8 @@ def analyze_market(
         elif current_price < ema20_d and ema20_d < ema50_d:
             htf_bias = "BEARISH"
 
-    # Compute Deterministic Global Signals: Primary (>=85%), Alternate (75-84%), and All Multiple Signals List!
-    shared_signal, alternate_signal, all_signals = compute_deterministic_shared_signal(
+    # Compute Deterministic Global Signals: Primary (>=85%), Alternate (75-84%), All Signals & Separated Hit-TP Signals!
+    shared_signal, alternate_signal, all_signals, hit_tp_signals, top_hit_tp_signals = compute_deterministic_shared_signal(
         symbol=symbol.upper(),
         timeframe=timeframe,
         candles=candles,
@@ -2234,6 +2271,8 @@ def analyze_market(
         "shared_signal": shared_signal,
         "alternate_signal": alternate_signal,
         "all_signals": all_signals,
+        "hit_tp_signals": hit_tp_signals,
+        "top_hit_tp_signals": top_hit_tp_signals,
         "mtf_trends": mtf_trends,
         "trendline_context": trendline_ctx,
         "patterns": pattern_data,

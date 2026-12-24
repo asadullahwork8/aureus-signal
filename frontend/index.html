@@ -499,11 +499,12 @@
             <div class="validator-stats mono" id="validatorStats">--</div>
           </div>
 
-          <!-- 4-TAB SIGNAL & MULTI-TIMEFRAME HUB (Primary >=85% | Alternate 75-84% | All Signals | MTF Trends) -->
+          <!-- 5-TAB SIGNAL & MULTI-TIMEFRAME HUB (Primary >=85% | Alternate 75-84% | All Signals | Hit TPs 3+ | MTF Trends) -->
           <div class="signal-tabs" id="signalTabs">
             <button type="button" class="signal-tab-btn active" data-tab="primary">Primary (&ge;85%)</button>
-            <button type="button" class="signal-tab-btn" data-tab="alternate">Alternate (75–84%)</button>
+            <button type="button" class="signal-tab-btn" data-tab="alternate">Alt (75–84%)</button>
             <button type="button" class="signal-tab-btn" data-tab="all">All Signals <span class="tab-count mono" id="allSignalsCount">0</span></button>
+            <button type="button" class="signal-tab-btn" data-tab="hittps">Hit TPs 3+ <span class="tab-count green mono" id="hitTpsCount">0</span></button>
             <button type="button" class="signal-tab-btn" data-tab="trends">MTF Trends</button>
           </div>
 
@@ -566,12 +567,20 @@
             </div>
           </div>
 
-          <!-- TAB 3: MULTIPLE SIGNALS SELECTOR (CHOOSE ANY QUALIFYING SIGNAL) -->
+          <!-- TAB 3: MULTIPLE SIGNALS SELECTOR (SEPARATED OPEN vs HIT-TP SIGNALS) -->
           <div id="allSignalsTabPane" class="hidden">
             <div class="tab-pane-intro">
-              <span>All qualifying <strong>Trendline + RSI</strong> signals (&ge;85% Primary &amp; 75–84% Alternate). Click <strong>Select</strong> on any signal to load it onto the chart &amp; alerts.</span>
+              <span>All qualifying <strong>Trendline + RSI</strong> signals (&ge;85% Primary &amp; 75–84% Alternate). Hit-TP signals are separated with tick marks (&#10003; per TP hit). Click <strong>Select &amp; Pin</strong> on any signal.</span>
             </div>
             <div class="all-signals-list" id="allSignalsList"></div>
+          </div>
+
+          <!-- TAB 4: DEDICATED HIT TPs (3+ / ALMOST 3 HIT TPs) -->
+          <div id="hitTpsTabPane" class="hidden">
+            <div class="tab-pane-intro">
+              <span>Dedicated tracker for signals that hit <strong>3/4 or 4/4 TPs</strong> (&#10003;&#10003;&#10003; / &#10003;&#10003;&#10003;&#10003;) or are <strong>Almost 3 Hit TPs</strong>, plus 1–2 TP hits separated below.</span>
+            </div>
+            <div class="all-signals-list" id="hitTpsList"></div>
           </div>
 
           <!-- TAB 4: MULTI-TIMEFRAME TRENDS (1D, 4H, 1H, 30m, 15m, 5m) -->

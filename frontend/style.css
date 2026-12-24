@@ -2074,11 +2074,11 @@ select:focus, input:focus {
   padding: 8px 6px;
 }
 
-/* 4-TAB SIGNAL & MULTI-TIMEFRAME HUB */
+/* 5-TAB SIGNAL & MULTI-TIMEFRAME HUB */
 .signal-tabs {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 5px;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 4px;
   background: var(--bg-input);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -2089,16 +2089,83 @@ select:focus, input:focus {
   background: transparent;
   border: 1px solid transparent;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 700;
-  padding: 7px 5px;
+  padding: 7px 3px;
   border-radius: 6px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 3px;
+  white-space: nowrap;
   transition: all 0.15s ease;
+}
+
+.tab-count.green {
+  background: var(--green-dim);
+  color: #34d399;
+}
+
+.sig-group-label {
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  padding: 4px 2px 2px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.tp-ticks-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--green-dim);
+  color: #34d399;
+  border: 1px solid rgba(16, 185, 129, 0.5);
+  letter-spacing: 1px;
+}
+
+.tp-ticks-badge.almost {
+  background: var(--gold-dim);
+  color: var(--gold);
+  border-color: rgba(245, 185, 66, 0.55);
+}
+
+.tp-ticks-badge.zero {
+  background: rgba(148, 163, 184, 0.1);
+  color: var(--text-muted);
+  border-color: var(--border);
+  letter-spacing: 0;
+}
+
+.tp-dot-strip {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.tp-dot {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+
+.tp-dot.hit {
+  background: var(--green-dim);
+  border-color: rgba(16, 185, 129, 0.55);
+  color: #34d399;
+  font-weight: 700;
 }
 
 .signal-tab-btn:hover {
