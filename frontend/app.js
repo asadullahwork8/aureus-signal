@@ -56,19 +56,85 @@ function applySavedOverlayCheckboxes() {
   });
 }
 
+const PINNED_PRIMARY_KEY = "aureus_pinned_primary_v1";
+
+function getPinnedSignalKey() {
+  return `${state.asset}:${state.exchange}`;
+}
+
+function loadPinnedSignalsMap() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PINNED_PRIMARY_KEY) || "{}");
+    if (raw && typeof raw === "object") return raw;
+  } catch (_) {}
+  return {};
+}
+
+function savePinnedSignalsMap(map) {
+  try {
+    localStorage.setItem(PINNED_PRIMARY_KEY, JSON.stringify(map));
+  } catch (_) {}
+}
+
+function setPinnedPrimarySignal(sigObj) {
+  if (!sigObj || !sigObj.plan) return;
+  const map = loadPinnedSignalsMap();
+  map[getPinnedSignalKey()] = JSON.parse(JSON.stringify(sigObj));
+  savePinnedSignalsMap(map);
+}
+
+function getOrPinPrimarySignal(a) {
+  if (!a) return null;
+  const key = getPinnedSignalKey();
+  const map = loadPinnedSignalsMap();
+  const pinned = map[key];
+
+  // If a signal is ALREADY pinned in the main Primary tab, NEVER change it until user selects another!
+  if (pinned && pinned.has_active_signal && pinned.plan) {
+    // Sync only live hit progress & daily count if the same signal_id is in fresh server response
+    const freshMatch = (Array.isArray(a.all_signals) ? a.all_signals : []).find(
+      (s) => s.signal_id === pinned.signal_id
+    );
+    if (freshMatch && freshMatch.progress) {
+      const p = pinned.progress || { tp1Hit: false, tp2Hit: false, tp3Hit: false, tp4Hit: false, slHit: false, status: "ACTIVE" };
+      const fp = freshMatch.progress;
+      p.tp1Hit = !!(p.tp1Hit || fp.tp1Hit);
+      p.tp2Hit = !!(p.tp2Hit || fp.tp2Hit);
+      p.tp3Hit = !!(p.tp3Hit || fp.tp3Hit);
+      p.tp4Hit = !!(p.tp4Hit || fp.tp4Hit);
+      p.slHit = !!(p.slHit || (!p.tp1Hit && fp.slHit));
+      if (p.tp4Hit || fp.status === "COMPLETED") p.status = "COMPLETED";
+      else if (p.slHit) p.status = "STOPPED";
+      else if (fp.status === "BE_CLOSED") p.status = "BE_CLOSED";
+      pinned.progress = p;
+      map[key] = pinned;
+      savePinnedSignalsMap(map);
+    }
+    pinned.daily_count = a.shared_signal?.daily_count ?? pinned.daily_count ?? 0;
+    pinned.is_pinned = true;
+    return pinned;
+  }
+
+  // Otherwise, pin the #1 highest-accuracy Primary (>=85%) signal automatically!
+  const freshPrimary = a.shared_signal;
+  if (freshPrimary && freshPrimary.has_active_signal && freshPrimary.plan) {
+    const copy = JSON.parse(JSON.stringify(freshPrimary));
+    copy.is_pinned = true;
+    map[key] = copy;
+    savePinnedSignalsMap(map);
+    return copy;
+  }
+  return freshPrimary || null;
+}
+
 function getSharedOfficialSignal(a) {
   if (!a) return null;
-  // 1. If user explicitly chose a specific signal from the "All Signals" tab, honor that selection!
-  if (state.selectedSignalId && Array.isArray(a.all_signals)) {
-    const picked = a.all_signals.find((s) => s.signal_id === state.selectedSignalId);
-    if (picked) return picked;
-  }
-  // 2. If viewing Alternate (75-84%) tab, return the Alternate signal
+  // If viewing Alternate (75-84%) tab, show the Alternate plan without overwriting the pinned Primary!
   if (state.activeSignalTab === "alternate") {
     return a.alternate_signal || null;
   }
-  // 3. Default: Primary (>=85%) signal
-  return a.shared_signal || null;
+  // Main Primary tab ALWAYS holds the pinned highest-accuracy signal until user explicitly selects another!
+  return getOrPinPrimarySignal(a);
 }
 
 window.getActiveLockedPlan = () => {
@@ -104,6 +170,9 @@ function updateLiveSharedProgress(livePrice) {
   }
 
   if (changed) {
+    if (sig.is_pinned) {
+      setPinnedPrimarySignal(sig);
+    }
     renderSignalAndPlan(a);
   }
 }
@@ -1059,8 +1128,8 @@ function renderSignalAndPlan(a) {
   renderMtfTrendsTab(a);
   syncSignalTabVisibility();
 
-  // Primary (>=85%), Alternate (75-84%), or User-Chosen Signal from All Signals tab
-  const isAltTab = (state.activeSignalTab === "alternate" && !state.selectedSignalId);
+  // Primary (Pinned — never changes until user selects another!) or Alternate (75-84%)
+  const isAltTab = (state.activeSignalTab === "alternate");
   const shared = getSharedOfficialSignal(a);
   const hasSig = !!(shared && shared.has_active_signal && shared.plan);
   const plan = hasSig ? shared.plan : null;
@@ -1083,15 +1152,15 @@ function renderSignalAndPlan(a) {
       }
     } else {
       const tierBadge = shared.tier === "ALTERNATE" ? "ALTERNATE 75–84%" : "PRIMARY ≥85%";
-      const chosenTag = state.selectedSignalId ? "★ SELECTED · " : "";
-      const sigTag = `${chosenTag}${shared.signal_id || "GLOBAL"} · ${shared.locked_at_utc || "SYNCED"} (${shared.setup_score || 85}%)`;
+      const pinNote = !isAltTab ? "📌 LOCKED · " : "";
+      const sigTag = `${pinNote}${shared.signal_id || "GLOBAL"} · ${shared.locked_at_utc || "SYNCED"} (${shared.setup_score || 85}%)`;
       if (prog.status === "COMPLETED" || prog.tp4Hit || prog.tp3Hit) {
         lockBar.classList.add("completed");
-        lockPill.innerHTML = `&#127942; ${tierBadge} · TP3/TP4 HIT SUCCESSFULLY`;
+        lockPill.innerHTML = `&#127942; ${tierBadge} · TP3/TP4 HIT (Locked Until You Select Other)`;
         lockTime.textContent = sigTag;
       } else if (prog.status === "STOPPED" || prog.slHit) {
         lockBar.classList.add("stopped");
-        lockPill.innerHTML = `&#128721; ${tierBadge} · SL HIT`;
+        lockPill.innerHTML = `&#128721; ${tierBadge} · SL HIT (Select Another in All Signals)`;
         lockTime.textContent = sigTag;
       } else if (prog.status === "BE_CLOSED") {
         lockBar.classList.add("completed");
@@ -1099,14 +1168,16 @@ function renderSignalAndPlan(a) {
         lockTime.textContent = sigTag;
       } else if (prog.tp2Hit) {
         lockBar.classList.add("completed");
-        lockPill.innerHTML = `&#127760; ${tierBadge} · TP2 HIT (Trail SL)`;
+        lockPill.innerHTML = `&#128274; ${tierBadge} · TP2 HIT (Trail SL)`;
         lockTime.textContent = sigTag;
       } else if (prog.tp1Hit) {
         lockBar.classList.add("completed");
-        lockPill.innerHTML = `&#127760; ${tierBadge} · TP1 HIT (Move SL to BE)`;
+        lockPill.innerHTML = `&#128274; ${tierBadge} · TP1 HIT (Move SL to BE)`;
         lockTime.textContent = sigTag;
       } else {
-        lockPill.innerHTML = `&#127760; ${tierBadge} GLOBAL SIGNAL`;
+        lockPill.innerHTML = !isAltTab
+          ? `&#128274; ${tierBadge} PINNED (Fixed Until You Select Other)`
+          : `&#127760; ${tierBadge} ALTERNATE SIGNAL`;
         lockTime.textContent = sigTag;
       }
     }
@@ -1204,7 +1275,7 @@ function renderAllSignalsTab(a) {
   if (!listEl) return;
   const dec = a.price_decimals ?? 2;
   const sigs = Array.isArray(a.all_signals) ? a.all_signals : [];
-  const activeSig = getSharedOfficialSignal(a);
+  const activeSig = getOrPinPrimarySignal(a);
 
   if (!sigs.length) {
     listEl.innerHTML = `<div class="alert-empty">No qualifying ≥75% Trendline + RSI signals across 5m–1D right now. Bot is waiting patiently for clean setups.</div>`;
@@ -1232,8 +1303,8 @@ function renderAllSignalsTab(a) {
         </div>
         <div class="sig-choice-foot">
           <span>${s.reason_summary || "Trendline + RSI"} · ${s.locked_at_utc}</span>
-          <button type="button" class="${isSelected ? "btn-gold" : "mini-btn"} select-sig-btn" data-sig-id="${s.signal_id}" data-sig-tier="${s.tier}">
-            ${isSelected ? "✓ Active" : "Select"}
+          <button type="button" class="${isSelected ? "btn-gold" : "mini-btn"} select-sig-btn" data-sig-id="${s.signal_id}">
+            ${isSelected ? "📌 Pinned in Primary" : "Select & Pin"}
           </button>
         </div>
       </div>
@@ -1242,8 +1313,12 @@ function renderAllSignalsTab(a) {
 
   listEl.querySelectorAll(".select-sig-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.selectedSignalId = btn.dataset.sigId;
-      state.activeSignalTab = btn.dataset.sigTier === "ALTERNATE" ? "alternate" : "primary";
+      const picked = sigs.find((s) => s.signal_id === btn.dataset.sigId);
+      if (!picked) return;
+      // Pin the user's newly selected signal in the main Primary tab until they select another!
+      setPinnedPrimarySignal(picked);
+      state.selectedSignalId = picked.signal_id;
+      state.activeSignalTab = "primary";
       if (state.data?.analysis) {
         renderSignalAndPlan(state.data.analysis);
         renderChartOverlays();
@@ -1292,7 +1367,6 @@ function renderMtfTrendsTab(a) {
       const targetTf = row.dataset.tf;
       if (!targetTf || targetTf === state.timeframe) return;
       state.timeframe = targetTf;
-      state.selectedSignalId = null;
       document.querySelectorAll("#tfToggle button").forEach((b) => {
         b.classList.toggle("active", b.dataset.value === targetTf);
       });
@@ -1809,7 +1883,6 @@ function bindEvents() {
       document.querySelectorAll("#tfToggle button").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       state.timeframe = btn.dataset.value;
-      state.selectedSignalId = null;
       hasFittedCurrentView = false;
       fetchDashboard();
     });
@@ -1819,9 +1892,6 @@ function bindEvents() {
     btn.addEventListener("click", () => {
       const tab = btn.dataset.tab;
       state.activeSignalTab = tab;
-      if (tab === "primary" || tab === "alternate") {
-        state.selectedSignalId = null;
-      }
       syncSignalTabVisibility();
       if (state.data?.analysis) {
         renderSignalAndPlan(state.data.analysis);
