@@ -1137,10 +1137,11 @@ def compute_deterministic_shared_signal(
         ),
     )[:12]
 
-    # Pick Primary (>=85%) for active TF (or fallback to best active MTF Primary if active TF has none? Keep active TF primary crisp, and let user see MTF ones in All Signals!)
-    if prim_tf:
-        primary_sig = dict(prim_tf[-1])
-        primary_sig["daily_count"] = min(7, today_primary_cnt)
+    # Pick the #1 HIGHEST-ACCURACY Primary (>=85%) signal across ALL qualifying signals!
+    prim_all = [s for s in all_signals if s["tier"] == "PRIMARY"]
+    if prim_all:
+        primary_sig = dict(prim_all[0])
+        primary_sig["daily_count"] = min(7, max(today_primary_cnt, len([s for s in prim_all if s["progress"]["status"] == "ACTIVE"])))
         primary_sig["max_daily"] = 7
         primary_sig["shared_for_all_users"] = True
         primary_sig["watching_pattern"] = pat_name
@@ -1170,16 +1171,11 @@ def compute_deterministic_shared_signal(
             "shared_for_all_users": True,
         }
 
-    # Pick Alternate Plan (75%-84% band) — prefer active TF alternate, else best active MTF alternate
-    alt_mtf = [s for s in all_signals if s["tier"] == "ALTERNATE" and s["progress"]["status"] == "ACTIVE"]
-    if alt_tf:
-        alternate_sig = dict(alt_tf[-1])
-        alternate_sig["daily_count"] = min(7, today_primary_cnt)
-        alternate_sig["max_daily"] = 7
-        alternate_sig["shared_for_all_users"] = True
-    elif alt_mtf:
-        alternate_sig = dict(alt_mtf[0])
-        alternate_sig["daily_count"] = min(7, today_primary_cnt)
+    # Pick the #1 HIGHEST-ACCURACY Alternate (75%-84%) signal across ALL qualifying signals!
+    alt_all = [s for s in all_signals if s["tier"] == "ALTERNATE"]
+    if alt_all:
+        alternate_sig = dict(alt_all[0])
+        alternate_sig["daily_count"] = primary_sig["daily_count"]
         alternate_sig["max_daily"] = 7
         alternate_sig["shared_for_all_users"] = True
     else:

@@ -2272,6 +2272,59 @@ select:focus, input:focus {
   border: 1px solid rgba(245, 185, 66, 0.45);
 }
 
+/* CLICK-TO-OPEN ACCORDION CARDS */
+.accordion-panel {
+  gap: 0;
+  transition: border-color 0.18s ease;
+}
+
+.accordion-panel.is-open {
+  gap: 12px;
+}
+
+.accordion-header {
+  cursor: pointer;
+  user-select: none;
+  border-radius: var(--radius-sm);
+  padding: 2px 4px;
+  transition: background 0.15s ease;
+}
+
+.accordion-header:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.accordion-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  color: var(--gold);
+  font-size: 13px;
+  transition: transform 0.2s ease, background 0.15s ease;
+  flex-shrink: 0;
+}
+
+.accordion-panel.is-open > .accordion-header .accordion-chevron {
+  transform: rotate(180deg);
+  background: var(--gold-dim);
+  border-color: rgba(245, 185, 66, 0.5);
+}
+
+.accordion-body {
+  display: none;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.accordion-panel.is-open > .accordion-body {
+  display: flex;
+}
+
 /* FOOTER */
 .footer {
   display: flex;

@@ -468,6 +468,7 @@ function initAlertCenter() {
   if (headerBtn) {
     headerBtn.addEventListener("click", () => {
       ensureAudioContext();
+      if (window.openAccordionPanel) window.openAccordionPanel("alertCenterPanel");
       document.getElementById("alertCenterPanel")?.scrollIntoView({ behavior: "smooth", block: "center" });
     });
   }

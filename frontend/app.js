@@ -1891,13 +1891,17 @@ function bindEvents() {
   document.getElementById("loadPlanToCalcBtn").addEventListener("click", () => {
     const p = getSharedOfficialSignal(state.data?.analysis)?.plan;
     if (!p) return;
+    openAccordionPanel("calcPanel");
     state.calcSide = p.side;
     document.querySelectorAll("#calcSideToggle button").forEach((b) => {
       b.classList.toggle("active", b.dataset.side === p.side);
     });
     document.getElementById("entryPriceInput").value = p.entry_mid;
     runCustomCalculator();
+    document.getElementById("calcPanel")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   });
+
+  bindAccordions();
 
   document.getElementById("addCoinForm").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -1919,6 +1923,34 @@ function bindEvents() {
     updateExchangeOptionsForAsset();
     renderWatchlist();
     fetchDashboard();
+  });
+}
+
+function openAccordionPanel(panelId) {
+  const panel = document.getElementById(panelId);
+  if (!panel) return;
+  panel.classList.add("is-open");
+  const hdr = panel.querySelector(":scope > .accordion-header");
+  if (hdr) hdr.setAttribute("aria-expanded", "true");
+}
+window.openAccordionPanel = openAccordionPanel;
+
+function bindAccordions() {
+  document.querySelectorAll(".accordion-panel > .accordion-header").forEach((hdr) => {
+    const toggle = (e) => {
+      if (e && e.target && e.target.closest(".accordion-no-toggle, button, select, a, input")) return;
+      const panel = hdr.closest(".accordion-panel");
+      if (!panel) return;
+      const isOpen = panel.classList.toggle("is-open");
+      hdr.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    };
+    hdr.addEventListener("click", toggle);
+    hdr.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        toggle(e);
+      }
+    });
   });
 }
 

@@ -311,143 +311,164 @@
           </div>
         </section>
 
-        <!-- A+ SNIPER CONFLUENCE, 30+ CANDLESTICKS & MTF DEMAND/SUPPLY MATRIX -->
-        <section class="panel sniper-panel" id="sniperPanel">
-          <div class="panel-header">
+        <!-- A+ SNIPER CONFLUENCE, 30+ CANDLESTICKS & MTF DEMAND/SUPPLY MATRIX (ACCORDION) -->
+        <section class="panel sniper-panel accordion-panel" id="sniperPanel">
+          <div class="panel-header accordion-header" role="button" tabindex="0" aria-expanded="false">
             <div>
               <h2 class="panel-title">&#127919; A+ Sniper Confluence &amp; Multi-TF Demand/Supply</h2>
-              <div class="sniper-sub" id="sniperAdvice">Evaluating 22+ chart/harmonic patterns, 30+ candles, breakout/retest &amp; MTF zones...</div>
+              <div class="sniper-sub" id="sniperAdvice">Evaluating Trendline + RSI, chart/harmonic patterns, 30+ candles &amp; MTF zones...</div>
             </div>
             <div style="display:flex; gap:7px; align-items:center; flex-wrap:wrap;">
               <span class="tag tag-gold mono" id="dailyQuotaBadge">TODAY: 0 / 7 SIGNALS</span>
               <span class="tag tag-cyan mono" id="sniperGateBadge">SCANNING</span>
+              <span class="accordion-chevron" aria-hidden="true">&#9662;</span>
             </div>
           </div>
 
-          <!-- 6-Point Sniper Checklist Grid -->
-          <div class="sniper-checks-grid" id="sniperChecksGrid"></div>
+          <div class="accordion-body">
+            <!-- 6-Point Sniper Checklist Grid -->
+            <div class="sniper-checks-grid" id="sniperChecksGrid"></div>
 
-          <!-- Active Candlestick Patterns & Breakout/Retest Row -->
-          <div class="sniper-mid-grid">
-            <div class="sniper-subcard">
-              <div class="sr-subtitle text-gold">DETECTED CANDLESTICK CONFIRMATIONS (30+ LIBRARY)</div>
-              <div class="candle-chips" id="candlePatternsList"></div>
+            <!-- Active Candlestick Patterns & Breakout/Retest Row -->
+            <div class="sniper-mid-grid">
+              <div class="sniper-subcard">
+                <div class="sr-subtitle text-gold">DETECTED CANDLESTICK CONFIRMATIONS (30+ LIBRARY)</div>
+                <div class="candle-chips" id="candlePatternsList"></div>
+              </div>
+              <div class="sniper-subcard">
+                <div class="sr-subtitle text-cyan">BREAKOUT &amp; RETEST / TRENDLINE STATUS</div>
+                <div id="retestStatusBox" class="retest-box">--</div>
+              </div>
             </div>
-            <div class="sniper-subcard">
-              <div class="sr-subtitle text-cyan">BREAKOUT &amp; RETEST / TRENDLINE STATUS</div>
-              <div id="retestStatusBox" class="retest-box">--</div>
-            </div>
-          </div>
 
-          <!-- Multi-Timeframe Demand & Supply Zones Matrix (Active TF + 1H + 1D) -->
-          <div>
-            <div class="sr-subtitle text-gold">MULTI-TIMEFRAME DEMAND &amp; SUPPLY ZONES (ORDER BLOCKS + FVG IMBALANCE)</div>
-            <div class="mtf-zones-grid" id="mtfZonesGrid"></div>
+            <!-- Multi-Timeframe Demand & Supply Zones Matrix (Active TF + 1H + 1D) -->
+            <div>
+              <div class="sr-subtitle text-gold">MULTI-TIMEFRAME DEMAND &amp; SUPPLY ZONES (ORDER BLOCKS + FVG IMBALANCE)</div>
+              <div class="mtf-zones-grid" id="mtfZonesGrid"></div>
+            </div>
           </div>
         </section>
 
-        <!-- TEMPLATE-STYLE MARKET OUTLOOK REPORT + POST-TP LIFECYCLE -->
-        <section class="panel outlook-panel" id="outlookPanel">
-          <div class="panel-header">
+        <!-- TEMPLATE-STYLE MARKET OUTLOOK REPORT + POST-TP LIFECYCLE (ACCORDION) -->
+        <section class="panel outlook-panel accordion-panel" id="outlookPanel">
+          <div class="panel-header accordion-header" role="button" tabindex="0" aria-expanded="false">
             <div>
               <h2 class="panel-title" id="outlookTitle">WEEKLY MARKET OUTLOOK — XAUUSD (GOLD)</h2>
               <div class="outlook-date" id="outlookDate">--</div>
             </div>
             <div style="display:flex; gap:8px; align-items:center;">
               <span class="badge-muted" id="outlookRefNote">Spot XAU/USD aligned</span>
-              <button type="button" class="btn-outline" id="copyOutlookBtn">Copy Report</button>
+              <button type="button" class="btn-outline accordion-no-toggle" id="copyOutlookBtn">Copy Report</button>
+              <span class="accordion-chevron" aria-hidden="true">&#9662;</span>
             </div>
           </div>
 
-          <div class="outlook-narrative" id="outlookNarrative">Loading live market outlook...</div>
+          <div class="accordion-body">
+            <div class="outlook-narrative" id="outlookNarrative">Loading live market outlook...</div>
 
-          <div class="scenarios-grid">
-            <div class="scenario-card bearish">
-              <div class="scenario-title">&#128315; BEARISH SCENARIO</div>
-              <p id="outlookBearish">--</p>
+            <div class="scenarios-grid">
+              <div class="scenario-card bearish">
+                <div class="scenario-title">&#128315; BEARISH SCENARIO</div>
+                <p id="outlookBearish">--</p>
+              </div>
+              <div class="scenario-card bullish">
+                <div class="scenario-title">&#128994; BULLISH SCENARIO</div>
+                <p id="outlookBullish">--</p>
+              </div>
             </div>
-            <div class="scenario-card bullish">
-              <div class="scenario-title">&#128994; BULLISH SCENARIO</div>
-              <p id="outlookBullish">--</p>
+
+            <div class="outlook-zones-box">
+              <div class="sr-subtitle text-gold">&#128992; KEY MARKET ZONES</div>
+              <div class="outlook-zones-grid" id="outlookZonesGrid"></div>
             </div>
+
+            <div class="outlook-preferred" id="outlookPreferred">--</div>
+
+            <div class="post-tp-box">
+              <div class="sr-subtitle text-cyan">&#128260; TRADE LIFECYCLE — WHAT HAPPENS AFTER ALL TPs HIT?</div>
+              <div class="post-tp-steps" id="postTpSteps"></div>
+            </div>
+
+            <div class="outlook-disclaimer">This is market analysis for informational purposes only and is not a recommendation or solicitation to invest.</div>
           </div>
-
-          <div class="outlook-zones-box">
-            <div class="sr-subtitle text-gold">&#128992; KEY MARKET ZONES</div>
-            <div class="outlook-zones-grid" id="outlookZonesGrid"></div>
-          </div>
-
-          <div class="outlook-preferred" id="outlookPreferred">--</div>
-
-          <div class="post-tp-box">
-            <div class="sr-subtitle text-cyan">&#128260; TRADE LIFECYCLE — WHAT HAPPENS AFTER ALL TPs HIT?</div>
-            <div class="post-tp-steps" id="postTpSteps"></div>
-          </div>
-
-          <div class="outlook-disclaimer">This is market analysis for informational purposes only and is not a recommendation or solicitation to invest.</div>
         </section>
 
-        <!-- SUPPORT / RESISTANCE & PROJECTED HIGH -->
+        <!-- SUPPORT / RESISTANCE & PROJECTED HIGH (ACCORDIONS) -->
         <section class="dual-grid">
-          <div class="panel">
-            <div class="panel-header">
+          <div class="panel accordion-panel" id="srAccordionPanel">
+            <div class="panel-header accordion-header" role="button" tabindex="0" aria-expanded="false">
               <h2 class="panel-title">Auto Resistance &amp; Support Zones</h2>
-              <span class="badge-muted">Multi-TF Swings + EMA</span>
+              <div style="display:flex; gap:7px; align-items:center;">
+                <span class="badge-muted">Multi-TF Swings + EMA</span>
+                <span class="accordion-chevron" aria-hidden="true">&#9662;</span>
+              </div>
             </div>
-            <div class="sr-section">
-              <div class="sr-subtitle text-red">RESISTANCE (CEILINGS)</div>
-              <div class="sr-list" id="resistanceList"></div>
-            </div>
-            <div class="sr-divider">
-              <span>CURRENT PRICE</span>
-              <span class="mono text-gold" id="srCurrentPrice">--</span>
-            </div>
-            <div class="sr-section">
-              <div class="sr-subtitle text-green">SUPPORT (FLOORS)</div>
-              <div class="sr-list" id="supportList"></div>
+            <div class="accordion-body">
+              <div class="sr-section">
+                <div class="sr-subtitle text-red">RESISTANCE (CEILINGS)</div>
+                <div class="sr-list" id="resistanceList"></div>
+              </div>
+              <div class="sr-divider">
+                <span>CURRENT PRICE</span>
+                <span class="mono text-gold" id="srCurrentPrice">--</span>
+              </div>
+              <div class="sr-section">
+                <div class="sr-subtitle text-green">SUPPORT (FLOORS)</div>
+                <div class="sr-list" id="supportList"></div>
+              </div>
             </div>
           </div>
 
-          <div class="panel">
-            <div class="panel-header">
+          <div class="panel accordion-panel" id="projectedHighPanel">
+            <div class="panel-header accordion-header" role="button" tabindex="0" aria-expanded="false">
               <h2 class="panel-title">Projected High Price It Can Touch</h2>
-              <span class="badge-muted">Upside Map</span>
+              <div style="display:flex; gap:7px; align-items:center;">
+                <span class="badge-muted">Upside Map</span>
+                <span class="accordion-chevron" aria-hidden="true">&#9662;</span>
+              </div>
             </div>
-            <div class="high-cards" id="projectedHighCards"></div>
+            <div class="accordion-body">
+              <div class="high-cards" id="projectedHighCards"></div>
 
-            <div class="macro-notes-box">
-              <div class="sr-subtitle text-gold">MACRO &amp; TECHNICAL RATIONALE</div>
-              <ul class="reason-list" id="reasonList"></ul>
+              <div class="macro-notes-box">
+                <div class="sr-subtitle text-gold">MACRO &amp; TECHNICAL RATIONALE</div>
+                <ul class="reason-list" id="reasonList"></ul>
+              </div>
             </div>
           </div>
         </section>
 
-        <!-- LIVE PUBLIC NEWS & FOREX FACTORY ECONOMIC CALENDAR -->
-        <section class="panel">
-          <div class="panel-header">
+        <!-- LIVE PUBLIC NEWS & FOREX FACTORY ECONOMIC CALENDAR (ACCORDION) -->
+        <section class="panel accordion-panel" id="newsPanel">
+          <div class="panel-header accordion-header" role="button" tabindex="0" aria-expanded="false">
             <div>
-              <h2 class="panel-title">Forex Factory Calendar &amp; Live Public News</h2>
+              <h2 class="panel-title">&#128240; Forex Factory Calendar &amp; Live Public News</h2>
               <div class="catalyst-row" id="catalystTags"></div>
             </div>
-            <div class="segmented small" id="newsFilter">
-              <button data-filter="ALL" class="active">All News</button>
-              <button data-filter="FF">Forex Factory</button>
-              <button data-filter="BEARISH">Bearish</button>
-              <button data-filter="BULLISH">Bullish</button>
-              <button data-filter="IMPACT">High Impact</button>
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+              <div class="segmented small accordion-no-toggle" id="newsFilter">
+                <button data-filter="ALL" class="active">All News</button>
+                <button data-filter="FF">Forex Factory</button>
+                <button data-filter="BEARISH">Bearish</button>
+                <button data-filter="BULLISH">Bullish</button>
+                <button data-filter="IMPACT">High Impact</button>
+              </div>
+              <span class="accordion-chevron" aria-hidden="true">&#9662;</span>
             </div>
           </div>
 
-          <!-- Forex Factory Economic Calendar Strip -->
-          <div class="ff-calendar-box">
-            <div class="ff-cal-head">
-              <span class="sr-subtitle text-gold" style="margin:0;">FOREX FACTORY WEEKLY ECONOMIC CALENDAR (USD &amp; HIGH IMPACT)</span>
-              <a href="https://www.forexfactory.com/calendar" target="_blank" rel="noopener noreferrer" class="ff-link">Open ForexFactory.com &nearr;</a>
+          <div class="accordion-body">
+            <!-- Forex Factory Economic Calendar Strip -->
+            <div class="ff-calendar-box">
+              <div class="ff-cal-head">
+                <span class="sr-subtitle text-gold" style="margin:0;">FOREX FACTORY WEEKLY ECONOMIC CALENDAR (USD &amp; HIGH IMPACT)</span>
+                <a href="https://www.forexfactory.com/calendar" target="_blank" rel="noopener noreferrer" class="ff-link">Open ForexFactory.com &nearr;</a>
+              </div>
+              <div class="ff-events-grid" id="ffCalendarList"></div>
             </div>
-            <div class="ff-events-grid" id="ffCalendarList"></div>
-          </div>
 
-          <div class="news-list" id="newsList"></div>
+            <div class="news-list" id="newsList"></div>
+          </div>
         </section>
       </div>
 
@@ -563,113 +584,128 @@
           </div>
         </section>
 
-        <!-- CUSTOM ENTRY SL / TP CALCULATOR -->
-        <section class="panel calc-panel">
-          <div class="panel-header">
-            <h2 class="panel-title">Custom Entry SL / TP Calculator</h2>
-            <span class="badge-muted" id="calcModeBadge">Swing Sizing</span>
+        <!-- CUSTOM ENTRY SL / TP CALCULATOR (ACCORDION) -->
+        <section class="panel calc-panel accordion-panel" id="calcPanel">
+          <div class="panel-header accordion-header" role="button" tabindex="0" aria-expanded="false">
+            <h2 class="panel-title">&#129518; Custom Entry SL / TP Calculator</h2>
+            <div style="display:flex; gap:7px; align-items:center;">
+              <span class="badge-muted" id="calcModeBadge">Swing Sizing</span>
+              <span class="accordion-chevron" aria-hidden="true">&#9662;</span>
+            </div>
           </div>
-          <p class="calc-desc">Enter the exact price where you plan to Buy or Sell. The engine calculates structural SL, TP1–TP3, position size, and setup grade.</p>
+          <div class="accordion-body">
+            <p class="calc-desc">Enter the exact price where you plan to Buy or Sell. The engine calculates structural SL, TP1–TP3, position size, and setup grade.</p>
 
-          <form id="customCalcForm" class="calc-form">
-            <div class="segmented full" id="calcSideToggle">
-              <button type="button" data-side="SELL" class="active side-sell">SELL / SHORT</button>
-              <button type="button" data-side="BUY" class="side-buy">BUY / LONG</button>
-            </div>
-
-            <div class="input-row">
-              <label for="entryPriceInput">Your Planned Entry Price</label>
-              <div class="input-with-btns">
-                <input type="number" step="any" id="entryPriceInput" placeholder="e.g. 3695.00" required />
-                <button type="button" class="mini-btn" id="useCurrentPriceBtn">Now</button>
-                <button type="button" class="mini-btn" id="useSuggestedPriceBtn">Suggested</button>
+            <form id="customCalcForm" class="calc-form">
+              <div class="segmented full" id="calcSideToggle">
+                <button type="button" data-side="SELL" class="active side-sell">SELL / SHORT</button>
+                <button type="button" data-side="BUY" class="side-buy">BUY / LONG</button>
               </div>
-            </div>
 
-            <div class="input-cols-3">
               <div class="input-row">
-                <label for="accountSizeInput">Capital ($)</label>
-                <input type="number" step="any" id="accountSizeInput" value="1000" min="10" required />
+                <label for="entryPriceInput">Your Planned Entry Price</label>
+                <div class="input-with-btns">
+                  <input type="number" step="any" id="entryPriceInput" placeholder="e.g. 3695.00" required />
+                  <button type="button" class="mini-btn" id="useCurrentPriceBtn">Now</button>
+                  <button type="button" class="mini-btn" id="useSuggestedPriceBtn">Suggested</button>
+                </div>
               </div>
-              <div class="input-row">
-                <label for="riskPctInput">Risk (%)</label>
-                <input type="number" step="0.1" id="riskPctInput" value="1.5" min="0.1" max="20" required />
-              </div>
-              <div class="input-row">
-                <label for="leverageInput">Leverage (x)</label>
-                <input type="number" step="1" id="leverageInput" value="5" min="1" max="50" required />
-              </div>
-            </div>
 
-            <button type="submit" class="btn-gold full">Calculate Exact SL, TP &amp; Plot on Chart</button>
-          </form>
+              <div class="input-cols-3">
+                <div class="input-row">
+                  <label for="accountSizeInput">Capital ($)</label>
+                  <input type="number" step="any" id="accountSizeInput" value="1000" min="10" required />
+                </div>
+                <div class="input-row">
+                  <label for="riskPctInput">Risk (%)</label>
+                  <input type="number" step="0.1" id="riskPctInput" value="1.5" min="0.1" max="20" required />
+                </div>
+                <div class="input-row">
+                  <label for="leverageInput">Leverage (x)</label>
+                  <input type="number" step="1" id="leverageInput" value="5" min="1" max="50" required />
+                </div>
+              </div>
 
-          <div id="customResult" class="custom-result hidden"></div>
+              <button type="submit" class="btn-gold full">Calculate Exact SL, TP &amp; Plot on Chart</button>
+            </form>
+
+            <div id="customResult" class="custom-result hidden"></div>
+          </div>
         </section>
 
-        <!-- MULTI-COIN TP / SL VOICE & SOUND ALERT CENTER -->
-        <section class="panel alert-panel" id="alertCenterPanel">
-          <div class="panel-header">
+        <!-- MULTI-COIN TP / SL VOICE & SOUND ALERT CENTER (ACCORDION) -->
+        <section class="panel alert-panel accordion-panel" id="alertCenterPanel">
+          <div class="panel-header accordion-header" role="button" tabindex="0" aria-expanded="false">
             <h2 class="panel-title">&#128276; TP / SL Voice &amp; Sound Alerts</h2>
-            <select id="alertSoundMode" class="sound-select" title="Choose voice or sound mode">
-              <option value="both">&#128266; Voice + Chime</option>
-              <option value="voice">&#128483; Voice Only</option>
-              <option value="chime">&#127925; Chime Only</option>
-              <option value="mute">&#128263; Visual Only</option>
-            </select>
+            <div style="display:flex; gap:7px; align-items:center;">
+              <select id="alertSoundMode" class="sound-select accordion-no-toggle" title="Choose voice or sound mode">
+                <option value="both">&#128266; Voice + Chime</option>
+                <option value="voice">&#128483; Voice Only</option>
+                <option value="chime">&#127925; Chime Only</option>
+                <option value="mute">&#128263; Visual Only</option>
+              </select>
+              <span class="accordion-chevron" aria-hidden="true">&#9662;</span>
+            </div>
           </div>
 
-          <div class="alert-test-row">
-            <button type="button" class="mini-btn" id="testAlmostHitBtn">&#9203; Test Almost Hit</button>
-            <button type="button" class="mini-btn" id="testTpHitBtn">&#9989; Test TP Hit</button>
-            <button type="button" class="mini-btn" id="testTpSuccessBtn">&#127942; Test Hit Success</button>
-            <button type="button" class="mini-btn" id="enableDesktopNotifBtn">Enable Desktop Popups</button>
-          </div>
-
-          <form id="addAlertForm" class="alert-form">
-            <div class="alert-form-row">
-              <div class="input-row">
-                <label for="alertCoinInput">Coin (BTC, GOLD, ETH...)</label>
-                <input type="text" id="alertCoinInput" value="BTCUSDT" placeholder="BTCUSDT or GOLD" required />
-              </div>
-              <div class="input-row">
-                <label for="alertSideSelect">Side</label>
-                <select id="alertSideSelect">
-                  <option value="SELL">SELL / SHORT</option>
-                  <option value="BUY">BUY / LONG</option>
-                </select>
-              </div>
-              <div class="input-row">
-                <label for="alertAlmostPctInput">Almost Hit (%)</label>
-                <input type="number" step="0.05" id="alertAlmostPctInput" value="0.35" min="0.05" max="5" />
-              </div>
+          <div class="accordion-body">
+            <div class="alert-test-row">
+              <button type="button" class="mini-btn" id="testAlmostHitBtn">&#9203; Test Almost Hit</button>
+              <button type="button" class="mini-btn" id="testTpHitBtn">&#9989; Test TP Hit</button>
+              <button type="button" class="mini-btn" id="testTpSuccessBtn">&#127942; Test Hit Success</button>
+              <button type="button" class="mini-btn" id="enableDesktopNotifBtn">Enable Desktop Popups</button>
             </div>
 
-            <div class="alert-form-targets">
-              <input type="number" step="any" id="alertTp1Input" placeholder="TP1 *" required />
-              <input type="number" step="any" id="alertTp2Input" placeholder="TP2 (opt)" />
-              <input type="number" step="any" id="alertTp3Input" placeholder="TP3 (opt)" />
-              <input type="number" step="any" id="alertSlInput" placeholder="SL (opt)" />
+            <form id="addAlertForm" class="alert-form">
+              <div class="alert-form-row">
+                <div class="input-row">
+                  <label for="alertCoinInput">Coin (BTC, GOLD, ETH...)</label>
+                  <input type="text" id="alertCoinInput" value="BTCUSDT" placeholder="BTCUSDT or GOLD" required />
+                </div>
+                <div class="input-row">
+                  <label for="alertSideSelect">Side</label>
+                  <select id="alertSideSelect">
+                    <option value="SELL">SELL / SHORT</option>
+                    <option value="BUY">BUY / LONG</option>
+                  </select>
+                </div>
+                <div class="input-row">
+                  <label for="alertAlmostPctInput">Almost Hit (%)</label>
+                  <input type="number" step="0.05" id="alertAlmostPctInput" value="0.35" min="0.05" max="5" />
+                </div>
+              </div>
+
+              <div class="alert-form-targets">
+                <input type="number" step="any" id="alertTp1Input" placeholder="TP1 *" required />
+                <input type="number" step="any" id="alertTp2Input" placeholder="TP2 (opt)" />
+                <input type="number" step="any" id="alertTp3Input" placeholder="TP3 (opt)" />
+                <input type="number" step="any" id="alertSlInput" placeholder="SL (opt)" />
+              </div>
+
+              <button type="submit" class="btn-outline full">+ Arm Voice &amp; Sound Alert</button>
+            </form>
+
+            <div class="armed-list" id="armedAlertsList"></div>
+
+            <div class="alert-hist-box">
+              <div class="sr-subtitle text-gold" style="margin-bottom:4px;">RECENT TRIGGERED NOTIFICATIONS</div>
+              <div class="alert-hist-list" id="alertHistoryList"></div>
             </div>
-
-            <button type="submit" class="btn-outline full">+ Arm Voice &amp; Sound Alert</button>
-          </form>
-
-          <div class="armed-list" id="armedAlertsList"></div>
-
-          <div class="alert-hist-box">
-            <div class="sr-subtitle text-gold" style="margin-bottom:4px;">RECENT TRIGGERED NOTIFICATIONS</div>
-            <div class="alert-hist-list" id="alertHistoryList"></div>
           </div>
         </section>
 
-        <!-- TECHNICAL INDICATORS SNAPSHOT -->
-        <section class="panel">
-          <div class="panel-header">
-            <h2 class="panel-title">Candle &amp; Indicator Telemetry</h2>
-            <span class="badge-muted" id="indTfBadge">4H + 1D</span>
+        <!-- TECHNICAL INDICATORS SNAPSHOT (ACCORDION) -->
+        <section class="panel accordion-panel" id="telemetryPanel">
+          <div class="panel-header accordion-header" role="button" tabindex="0" aria-expanded="false">
+            <h2 class="panel-title">&#128202; Candle &amp; Indicator Telemetry</h2>
+            <div style="display:flex; gap:7px; align-items:center;">
+              <span class="badge-muted" id="indTfBadge">4H + 1D</span>
+              <span class="accordion-chevron" aria-hidden="true">&#9662;</span>
+            </div>
           </div>
-          <div class="ind-grid" id="indicatorGrid"></div>
+          <div class="accordion-body">
+            <div class="ind-grid" id="indicatorGrid"></div>
+          </div>
         </section>
       </div>
     </main>
