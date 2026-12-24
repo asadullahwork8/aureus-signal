@@ -2074,32 +2074,81 @@ select:focus, input:focus {
   padding: 8px 6px;
 }
 
-/* 5-TAB SIGNAL & MULTI-TIMEFRAME HUB */
+/* 6-TAB SIGNAL & MULTI-TIMEFRAME HUB (CLEAN 3x2 GRID) */
 .signal-tabs {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 4px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
   background: var(--bg-input);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  padding: 4px;
+  padding: 5px;
 }
 
 .signal-tab-btn {
   background: transparent;
   border: 1px solid transparent;
   color: var(--text-muted);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 700;
-  padding: 7px 3px;
+  padding: 7px 5px;
   border-radius: 6px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 3px;
+  gap: 4px;
   white-space: nowrap;
   transition: all 0.15s ease;
+}
+
+/* DATE-WISE SUB-TABS */
+.date-subtabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 8px;
+}
+
+.date-subtab-btn {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 5px 9px;
+  border-radius: 99px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: all 0.15s ease;
+}
+
+.date-subtab-btn:hover {
+  border-color: rgba(245, 185, 66, 0.5);
+  color: #fff;
+}
+
+.date-subtab-btn.active {
+  background: var(--gold-dim);
+  border-color: rgba(245, 185, 66, 0.75);
+  color: var(--gold);
+}
+
+.date-summary-bar {
+  font-size: 11px;
+  color: var(--text-muted);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 9px;
+  margin-bottom: 8px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 .tab-count.green {

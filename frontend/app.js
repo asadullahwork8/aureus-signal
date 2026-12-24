@@ -8,8 +8,9 @@ const state = {
   market: "futures",
   mode: "intraday",
   timeframe: "15m",
-  activeSignalTab: "primary", // "primary" | "alternate" | "all" | "trends"
-  selectedSignalId: null,     // user-picked signal ID from All Signals tab (optional)
+  activeSignalTab: "primary", // "primary" | "alternate" | "all" | "hittps" | "bydate" | "trends"
+  selectedSignalId: null,     // user-picked signal ID
+  selectedDateIso: null,      // active date tab in "By Date" view
   calcSide: "SELL",
   newsFilter: "ALL",
   watchlist: loadWatchlist(),
@@ -1119,16 +1120,20 @@ function renderSignalAndPlan(a) {
     }
   }
 
-  // Update All Signals & Hit TPs (3+) tab counts & render tabs cleanly
+  // Update All Signals, Hit TPs (3+) & By Date tab counts & render tabs cleanly
   const allSigs = Array.isArray(a.all_signals) ? a.all_signals : [];
   const topHitSigs = Array.isArray(a.top_hit_tp_signals) ? a.top_hit_tp_signals : [];
+  const byDateGroups = Array.isArray(a.signals_by_date) ? a.signals_by_date : [];
   const cntEl = document.getElementById("allSignalsCount");
   if (cntEl) cntEl.textContent = String(allSigs.length);
   const hitCntEl = document.getElementById("hitTpsCount");
   if (hitCntEl) hitCntEl.textContent = String(topHitSigs.length);
+  const dateCntEl = document.getElementById("byDateCount");
+  if (dateCntEl) dateCntEl.textContent = String(byDateGroups.length);
 
   renderAllSignalsTab(a);
   renderHitTpsTab(a);
+  renderByDateTab(a);
   renderMtfTrendsTab(a);
   syncSignalTabVisibility();
 
@@ -1265,11 +1270,13 @@ function syncSignalTabVisibility() {
   const planPane = document.getElementById("signalPlanTabPane");
   const allPane = document.getElementById("allSignalsTabPane");
   const hitPane = document.getElementById("hitTpsTabPane");
+  const datePane = document.getElementById("byDateTabPane");
   const trendsPane = document.getElementById("mtfTrendsTabPane");
   const tab = state.activeSignalTab;
-  if (planPane) planPane.classList.toggle("hidden", tab === "all" || tab === "hittps" || tab === "trends");
+  if (planPane) planPane.classList.toggle("hidden", tab === "all" || tab === "hittps" || tab === "bydate" || tab === "trends");
   if (allPane) allPane.classList.toggle("hidden", tab !== "all");
   if (hitPane) hitPane.classList.toggle("hidden", tab !== "hittps");
+  if (datePane) datePane.classList.toggle("hidden", tab !== "bydate");
   if (trendsPane) trendsPane.classList.toggle("hidden", tab !== "trends");
   document.querySelectorAll("#signalTabs .signal-tab-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === tab);
@@ -1404,6 +1411,56 @@ function renderHitTpsTab(a) {
 
   listEl.innerHTML = html;
   wireSelectPinButtons(listEl, allHit);
+}
+
+function renderByDateTab(a) {
+  const tabsEl = document.getElementById("dateSubTabs");
+  const barEl = document.getElementById("dateSummaryBar");
+  const listEl = document.getElementById("byDateSignalsList");
+  if (!tabsEl || !listEl) return;
+
+  const groups = Array.isArray(a.signals_by_date) ? a.signals_by_date : [];
+  if (!groups.length) {
+    tabsEl.innerHTML = "";
+    if (barEl) barEl.textContent = "No dated signals available yet.";
+    listEl.innerHTML = `<div class="alert-empty">No qualifying ≥75% signals recorded yet.</div>`;
+    return;
+  }
+
+  // Keep currently chosen date tab if still present; otherwise default to newest date
+  if (!state.selectedDateIso || !groups.some((g) => g.date_iso === state.selectedDateIso)) {
+    state.selectedDateIso = groups[0].date_iso;
+  }
+
+  tabsEl.innerHTML = groups.map((g) => `
+    <button type="button" class="date-subtab-btn ${g.date_iso === state.selectedDateIso ? "active" : ""}" data-date="${g.date_iso}">
+      <span>${g.date_label}</span>
+      <span class="tab-count mono">${g.count}</span>
+    </button>
+  `).join("");
+
+  tabsEl.querySelectorAll(".date-subtab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.selectedDateIso = btn.dataset.date;
+      renderByDateTab(a);
+    });
+  });
+
+  const activeGroup = groups.find((g) => g.date_iso === state.selectedDateIso) || groups[0];
+  const dec = a.price_decimals ?? 2;
+  const activeSig = getOrPinPrimarySignal(a);
+
+  if (barEl) {
+    barEl.innerHTML = `
+      <span>&#128197; <strong>${activeGroup.date_label}</strong> (${activeGroup.date_iso})</span>
+      <span>Total: <strong>${activeGroup.count}</strong> · Hit TPs: <strong class="text-green">${activeGroup.hit_count}</strong> · 3+ TPs: <strong class="text-gold">${activeGroup.top3_count}</strong></span>
+    `;
+  }
+
+  listEl.innerHTML = (activeGroup.signals || [])
+    .map((s) => buildSignalChoiceCardHtml(s, dec, activeSig))
+    .join("");
+  wireSelectPinButtons(listEl, activeGroup.signals || []);
 }
 
 function renderMtfTrendsTab(a) {

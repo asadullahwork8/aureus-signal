@@ -1019,6 +1019,8 @@ def scan_timeframe_signals(
             "timeframe": timeframe,
             "status": prog["status"],
             "signal_id": sig_id,
+            "date_iso": dt_i.strftime("%Y-%m-%d"),
+            "date_short": dt_i.strftime("%b %d"),
             "locked_at_utc": dt_i.strftime("%b %d · %H:%M UTC"),
             "locked_timestamp": c["time"],
             "locked_price": entry_mid,
@@ -1105,14 +1107,16 @@ def compute_deterministic_shared_signal(
     prim_tf = [s for s in usable_tf if s["tier"] == "PRIMARY"]
     alt_tf = [s for s in usable_tf if s["tier"] == "ALTERNATE"]
 
-    # 2. Scan Multi-Timeframes (5m, 15m, 30m, 1h, 4h, 1d) for BOTH active signals AND TP-hit winners!
+    # 2. Scan Multi-Timeframes (5m, 15m, 30m, 1h, 4h, 1d) for Active, Hit-TP & Date-Wise signals!
     trend_lookup = {item["tf"]: item for item in (mtf_trends or {}).get("items", [])}
     all_signals_map: Dict[str, Dict[str, Any]] = {}
     hit_tp_map: Dict[str, Dict[str, Any]] = {}
+    date_pool_map: Dict[str, Dict[str, Any]] = {}
 
     for s in (prim_tf[-2:] + alt_tf[-2:]):
         all_signals_map[s["signal_id"]] = s
     for s in tf_sigs:
+        date_pool_map[s["signal_id"]] = s
         if s.get("tp_hits_count", 0) >= 1:
             hit_tp_map[s["signal_id"]] = s
 
@@ -1140,10 +1144,46 @@ def compute_deterministic_shared_signal(
             m_alt = [s for s in m_active if s["tier"] == "ALTERNATE"]
             for pick in (m_prim[-1:] + m_alt[-1:]):
                 all_signals_map[pick["signal_id"]] = pick
-            # Also collect all TP-hit winners (especially 3/4 & 4/4 TP hits!) across timeframes
+            # Collect TP-hit winners & date-wise archive across timeframes
             for hs in m_sigs:
+                date_pool_map[hs["signal_id"]] = hs
                 if hs.get("tp_hits_count", 0) >= 1:
                     hit_tp_map[hs["signal_id"]] = hs
+
+    # Group ALL qualifying signals date-wise (newest date tab first, up to 10 distinct dates)
+    now_utc_d = datetime.datetime.now(datetime.timezone.utc).date()
+    yest_utc_d = now_utc_d - datetime.timedelta(days=1)
+    grouped_dates: Dict[str, List[Dict[str, Any]]] = {}
+    for s in date_pool_map.values():
+        d_iso = s.get("date_iso") or now_utc_d.strftime("%Y-%m-%d")
+        grouped_dates.setdefault(d_iso, []).append(s)
+
+    signals_by_date: List[Dict[str, Any]] = []
+    for d_iso in sorted(grouped_dates.keys(), reverse=True)[:10]:
+        d_sigs = sorted(
+            grouped_dates[d_iso],
+            key=lambda s: (
+                -s.get("tp_hits_count", 0),
+                0 if s["tier"] == "PRIMARY" else 1,
+                -s["setup_score"],
+                -s["locked_timestamp"],
+            ),
+        )[:12]
+        short_lbl = d_sigs[0].get("date_short") or d_iso
+        if d_iso == now_utc_d.strftime("%Y-%m-%d"):
+            d_label = f"Today ({short_lbl})"
+        elif d_iso == yest_utc_d.strftime("%Y-%m-%d"):
+            d_label = f"Yesterday ({short_lbl})"
+        else:
+            d_label = short_lbl
+        signals_by_date.append({
+            "date_iso": d_iso,
+            "date_label": d_label,
+            "count": len(d_sigs),
+            "hit_count": sum(1 for x in d_sigs if x.get("tp_hits_count", 0) >= 1),
+            "top3_count": sum(1 for x in d_sigs if x.get("tp_hits_count", 0) >= 3),
+            "signals": d_sigs,
+        })
 
     # Sort All Signals: Active first -> Primary (>=85%) first -> Highest Score -> Active TF first -> Most Recent
     all_signals = sorted(
@@ -1218,7 +1258,7 @@ def compute_deterministic_shared_signal(
     else:
         alternate_sig = None
 
-    return primary_sig, alternate_sig, all_signals, hit_tp_signals, top_hit_tp_signals
+    return primary_sig, alternate_sig, all_signals, hit_tp_signals, top_hit_tp_signals, signals_by_date
 
 
 def bollinger_calc(closes: List[float], period: int = 20, mult: float = 2.0) -> Dict[str, Optional[float]]:
@@ -2168,8 +2208,8 @@ def analyze_market(
         elif current_price < ema20_d and ema20_d < ema50_d:
             htf_bias = "BEARISH"
 
-    # Compute Deterministic Global Signals: Primary (>=85%), Alternate (75-84%), All Signals & Separated Hit-TP Signals!
-    shared_signal, alternate_signal, all_signals, hit_tp_signals, top_hit_tp_signals = compute_deterministic_shared_signal(
+    # Compute Deterministic Global Signals: Primary (>=85%), Alternate (75-84%), All Signals, Hit-TPs & Date-Wise Archive!
+    shared_signal, alternate_signal, all_signals, hit_tp_signals, top_hit_tp_signals, signals_by_date = compute_deterministic_shared_signal(
         symbol=symbol.upper(),
         timeframe=timeframe,
         candles=candles,
@@ -2273,6 +2313,7 @@ def analyze_market(
         "all_signals": all_signals,
         "hit_tp_signals": hit_tp_signals,
         "top_hit_tp_signals": top_hit_tp_signals,
+        "signals_by_date": signals_by_date,
         "mtf_trends": mtf_trends,
         "trendline_context": trendline_ctx,
         "patterns": pattern_data,
