@@ -19,6 +19,7 @@ from backend.market_data import (
     fetch_exchange_tickers,
     fetch_live_spot_gold,
     fetch_macro_snapshot,
+    fetch_order_book_and_order_flow,
     fetch_spot_xau_candles,
     fetch_yahoo_candles,
 )
@@ -139,9 +140,10 @@ async def build_dashboard_payload(
         fetch_exchange_tickers(session, asset),
         get_macro(),
         get_news(),
+        fetch_order_book_and_order_flow(session, asset, exchange, market, spot_gold=spot_gold_live),
     )
     tf_map = dict(zip(unique_tfs, tf_results[:len(unique_tfs)]))
-    tickers, macro, news = tf_results[len(unique_tfs):]
+    tickers, macro, news, order_flow = tf_results[len(unique_tfs):]
 
     candles = tf_map.get(timeframe) or []
     anchor_1h_candles = tf_map.get("1h") or candles
@@ -164,6 +166,7 @@ async def build_dashboard_payload(
         macro=macro,
         news=news,
         mtf_candles=mtf_candles,
+        order_flow=order_flow,
     )
 
     # Strip bulky raw daily candles from macro response

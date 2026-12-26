@@ -486,3 +486,195 @@ def _simple_ema(values: List[float], period: int) -> Optional[float]:
     for v in values[period:]:
         e = v * k + e * (1.0 - k)
     return e
+
+
+async def fetch_order_book_and_order_flow(
+    session: aiohttp.ClientSession,
+    symbol: str = "GOLD",
+    exchange: str = "spot_xau",
+    market: str = "futures",
+    spot_gold: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Fetches live L2 Order Book depth (top 50 bids & asks) + recent aggressive Order Flow trades
+    (Buy vs Sell Delta / CVD) from Binance & Bybit, computes Liquidity Walls (major resting
+    Bid/Ask USD clusters), Bid-Ask Imbalance %, and Order Flow Bias (-100 to +100).
+    For Spot Gold (XAU/USD), reads PAXGUSDT / XAUTUSDT institutional order books and aligns
+    wall price levels seamlessly to live Spot XAU/USD.
+    """
+    sym_u = symbol.upper().strip()
+    is_gold = sym_u in ("GOLD", "XAUUSD", "PAXGUSDT", "XAUTUSDT", "GC=F")
+    ob_symbol = "XAUTUSDT" if (is_gold and exchange == "bybit_xaut") else ("PAXGUSDT" if is_gold else (sym_u if sym_u.endswith(("USDT", "USD")) else f"{sym_u}USDT"))
+
+    # Fetch L2 Order Book + Recent AggTrades in parallel (with fallback endpoints)
+    use_bybit = exchange in ("bybit", "bybit_xaut")
+    by_cat = "linear" if market == "futures" else "spot"
+
+    if use_bybit:
+        depth_urls = [
+            ("bybit", f"https://api.bybit.com/v5/market/orderbook?category={by_cat}&symbol={ob_symbol}&limit=50"),
+            ("binance", f"https://data-api.binance.vision/api/v3/depth?symbol={ob_symbol}&limit=50"),
+        ]
+        trade_urls = [
+            ("bybit", f"https://api.bybit.com/v5/market/recent-trade?category={by_cat}&symbol={ob_symbol}&limit=100"),
+            ("binance", f"https://data-api.binance.vision/api/v3/trades?symbol={ob_symbol}&limit=100"),
+        ]
+    else:
+        depth_urls = (
+            [
+                ("binance", f"https://fapi.binance.com/fapi/v1/depth?symbol={ob_symbol}&limit=50"),
+                ("binance", f"https://data-api.binance.vision/api/v3/depth?symbol={ob_symbol}&limit=50"),
+                ("bybit", f"https://api.bybit.com/v5/market/orderbook?category=linear&symbol={ob_symbol}&limit=50"),
+            ]
+            if market == "futures"
+            else [
+                ("binance", f"https://api.binance.com/api/v3/depth?symbol={ob_symbol}&limit=50"),
+                ("binance", f"https://data-api.binance.vision/api/v3/depth?symbol={ob_symbol}&limit=50"),
+                ("bybit", f"https://api.bybit.com/v5/market/orderbook?category=spot&symbol={ob_symbol}&limit=50"),
+            ]
+        )
+        trade_urls = (
+            [
+                ("binance", f"https://fapi.binance.com/fapi/v1/aggTrades?symbol={ob_symbol}&limit=100"),
+                ("binance", f"https://data-api.binance.vision/api/v3/trades?symbol={ob_symbol}&limit=100"),
+            ]
+            if market == "futures"
+            else [
+                ("binance", f"https://api.binance.com/api/v3/trades?symbol={ob_symbol}&limit=100"),
+                ("binance", f"https://data-api.binance.vision/api/v3/trades?symbol={ob_symbol}&limit=100"),
+            ]
+        )
+
+    async def _fetch_depth():
+        for src, url in depth_urls:
+            d = await _get_json(session, url, timeout=7)
+            if not d:
+                continue
+            if src == "bybit":
+                res = d.get("result") or {}
+                b = res.get("b") or []
+                a = res.get("a") or []
+                if b and a:
+                    return src, [(float(x[0]), float(x[1])) for x in b], [(float(x[0]), float(x[1])) for x in a]
+            else:
+                b = d.get("bids") or []
+                a = d.get("asks") or []
+                if b and a:
+                    return src, [(float(x[0]), float(x[1])) for x in b], [(float(x[0]), float(x[1])) for x in a]
+        return None, [], []
+
+    async def _fetch_trades():
+        for src, url in trade_urls:
+            d = await _get_json(session, url, timeout=7)
+            if not d:
+                continue
+            if src == "bybit":
+                lst = (d.get("result") or {}).get("list") or []
+                if lst:
+                    return src, lst
+            elif isinstance(d, list) and d:
+                return src, d
+        return None, []
+
+    (depth_src, bids, asks), (trade_src, trades) = await asyncio.gather(_fetch_depth(), _fetch_trades())
+
+    if not bids or not asks:
+        return {
+            "available": False,
+            "source": "Unavailable",
+            "bid_vol_usd": 0.0,
+            "ask_vol_usd": 0.0,
+            "bid_pct": 50.0,
+            "ask_pct": 50.0,
+            "imbalance_pct": 0.0,
+            "buy_flow_usd": 0.0,
+            "sell_flow_usd": 0.0,
+            "order_flow_delta_pct": 0.0,
+            "bid_walls": [],
+            "ask_walls": [],
+            "liquidity_bias": "NEUTRAL",
+            "order_flow_score": 0.0,
+            "summary": "Order book feed temporarily unavailable.",
+        }
+
+    # Rebase order book prices to Spot XAU/USD if viewing spot_xau so liquidity walls match the chart!
+    mid_ob = (bids[0][0] + asks[0][0]) / 2.0
+    price_offset = 0.0
+    if is_gold and exchange == "spot_xau" and spot_gold and spot_gold.get("available") and spot_gold.get("price"):
+        price_offset = float(spot_gold["price"]) - mid_ob
+
+    dec = 2 if (mid_ob + price_offset) >= 100 else (4 if (mid_ob + price_offset) >= 1 else 6)
+
+    bid_rows = [(round(p + price_offset, dec), q, p * q) for p, q in bids]
+    ask_rows = [(round(p + price_offset, dec), q, p * q) for p, q in asks]
+
+    bid_vol_usd = sum(x[2] for x in bid_rows)
+    ask_vol_usd = sum(x[2] for x in ask_rows)
+    total_book = max(bid_vol_usd + ask_vol_usd, 1e-6)
+    bid_pct = round((bid_vol_usd / total_book) * 100.0, 1)
+    ask_pct = round(100.0 - bid_pct, 1)
+    imbalance_pct = round(((bid_vol_usd - ask_vol_usd) / total_book) * 100.0, 1)
+
+    # Top 3 largest Bid Liquidity Walls (Support) & Ask Liquidity Walls (Resistance)
+    top_bids = sorted(bid_rows, key=lambda x: x[2], reverse=True)[:3]
+    top_asks = sorted(ask_rows, key=lambda x: x[2], reverse=True)[:3]
+    bid_walls = [{"price": x[0], "qty": round(x[1], 3), "usd": round(x[2], 0)} for x in sorted(top_bids, key=lambda x: x[0], reverse=True)]
+    ask_walls = [{"price": x[0], "qty": round(x[1], 3), "usd": round(x[2], 0)} for x in sorted(top_asks, key=lambda x: x[0])]
+
+    # Compute real Aggressive Order Flow Delta (Buy market orders vs Sell market orders)
+    buy_flow_usd = 0.0
+    sell_flow_usd = 0.0
+    for tr in trades:
+        if trade_src == "bybit":
+            p = float(tr.get("price", 0))
+            q = float(tr.get("size", 0))
+            is_buy_aggr = str(tr.get("side", "")).lower() == "buy"
+        else:
+            p = float(tr.get("p", tr.get("price", 0)))
+            q = float(tr.get("q", tr.get("qty", 0)))
+            # Binance: m / isBuyerMaker == True means seller was aggressor (market sell)
+            is_maker_buyer = tr.get("m", tr.get("isBuyerMaker", False))
+            is_buy_aggr = not bool(is_maker_buyer)
+        notional = p * q
+        if is_buy_aggr:
+            buy_flow_usd += notional
+        else:
+            sell_flow_usd += notional
+
+    total_flow = max(buy_flow_usd + sell_flow_usd, 1e-6)
+    delta_pct = round(((buy_flow_usd - sell_flow_usd) / total_flow) * 100.0, 1) if (buy_flow_usd + sell_flow_usd) > 0 else 0.0
+
+    # Combined Liquidity & Order Flow Score (-100 to +100)
+    of_score = round(max(-100.0, min(100.0, imbalance_pct * 0.65 + delta_pct * 0.55)), 1)
+    if of_score >= 12:
+        liq_bias = "BULLISH"
+    elif of_score <= -12:
+        liq_bias = "BEARISH"
+    else:
+        liq_bias = "NEUTRAL"
+
+    top_bid_p = bid_walls[0]["price"] if bid_walls else None
+    top_ask_p = ask_walls[0]["price"] if ask_walls else None
+    summary = (
+        f"Book Imbalance {imbalance_pct:+.1f}% ({bid_pct}% Bids / {ask_pct}% Asks) · "
+        f"Order Flow Delta {delta_pct:+.1f}% · "
+        f"Key Bid Wall: {top_bid_p} · Key Ask Wall: {top_ask_p}"
+    )
+
+    return {
+        "available": True,
+        "source": f"{(depth_src or 'exchange').upper()} L2 ({ob_symbol})",
+        "bid_vol_usd": round(bid_vol_usd, 0),
+        "ask_vol_usd": round(ask_vol_usd, 0),
+        "bid_pct": bid_pct,
+        "ask_pct": ask_pct,
+        "imbalance_pct": imbalance_pct,
+        "buy_flow_usd": round(buy_flow_usd, 0),
+        "sell_flow_usd": round(sell_flow_usd, 0),
+        "order_flow_delta_pct": delta_pct,
+        "bid_walls": bid_walls,
+        "ask_walls": ask_walls,
+        "liquidity_bias": liq_bias,
+        "order_flow_score": of_score,
+        "summary": summary,
+    }

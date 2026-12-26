@@ -967,31 +967,38 @@ def evaluate_sniper_confluence(
 
     passed_count = sum(1 for c in checks if c["passed"])
     PRIMARY_MIN = 85
+    ELITE_MIN = 90
     ALTERNATE_MIN = 75
 
-    if score >= PRIMARY_MIN and c6_pass:
+    if score >= ELITE_MIN and c6_pass:
         tier = "PRIMARY"
-        grade = f"PRIMARY SIGNAL ({score}% >= 85%)"
+        grade = f"PRIORITY ELITE ({score}% >= 90%)"
         status = "PRIMARY_SIGNAL"
-        advice = f"Primary Trendline + RSI signal unlocked ({score}% >= 85%, R:R {main_rr}:1). Official global signal active."
+        advice = f"Top Priority >= 90% Trendline + RSI + Order Flow signal ({score}%, R:R {main_rr}:1). Unlimited signals active."
+    elif score >= PRIMARY_MIN and c6_pass:
+        tier = "PRIMARY"
+        grade = f"PRIMARY SIGNAL ({score}% > 84%)"
+        status = "PRIMARY_SIGNAL"
+        advice = f"Primary > 84% signal unlocked ({score}%, R:R {main_rr}:1). Official signal active."
     elif score >= ALTERNATE_MIN and c6_pass:
         tier = "ALTERNATE"
         grade = f"ALTERNATE PLAN ({score}% · 75–84%)"
         status = "ALTERNATE_SIGNAL"
-        advice = f"Setup scored {score}% (75–84% band) — placed in Alternate Plan tab. Use tighter confirmation until >= 85%."
+        advice = f"Setup scored {score}% (75–84% band) — placed in Alternate Plan tab (or promoted to Primary if backtest >85%)."
     else:
         tier = "STANDBY"
         grade = f"STANDBY ({score}% < 75%)"
         status = "NO_SIGNAL_BELOW_75"
         missing = [c["label"] for c in checks if not c["passed"]][:3]
         advice = (
-            f"Setup at {score}% (below 75% Alternate / 85% Primary threshold). "
-            f"Waiting for: {', '.join(missing) if missing else 'Trendline + RSI alignment'}."
+            f"Setup at {score}% (below 75% Alternate / >84% Primary threshold). "
+            f"Waiting for: {', '.join(missing) if missing else 'Trendline + RSI + Liquidity alignment'}."
         )
 
     return {
         "confluence_score": score,
         "min_primary_score": PRIMARY_MIN,
+        "min_elite_score": ELITE_MIN,
         "min_alternate_score": ALTERNATE_MIN,
         "min_required_score": PRIMARY_MIN,
         "tier": tier,
@@ -1000,6 +1007,6 @@ def evaluate_sniper_confluence(
         "grade": grade,
         "status": status,
         "advice": advice,
-        "max_daily_signals": 7,
+        "unlimited_signals": True,
         "checks": checks,
     }

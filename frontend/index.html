@@ -319,8 +319,8 @@
               <div class="sniper-sub" id="sniperAdvice">Evaluating Trendline + RSI, chart/harmonic patterns, 30+ candles &amp; MTF zones...</div>
             </div>
             <div style="display:flex; gap:7px; align-items:center; flex-wrap:wrap;">
-              <span class="tag tag-gold mono" id="dailyQuotaBadge">TODAY: 0 / 7 SIGNALS</span>
-              <span class="tag tag-cyan mono" id="sniperGateBadge">SCANNING</span>
+              <span class="tag tag-cyan mono" id="dailyQuotaBadge">&#8734; UNLIMITED SIGNALS</span>
+              <span class="tag tag-gold mono" id="sniperGateBadge">SCANNING</span>
               <span class="accordion-chevron" aria-hidden="true">&#9662;</span>
             </div>
           </div>
@@ -499,25 +499,45 @@
             <div class="validator-stats mono" id="validatorStats">--</div>
           </div>
 
+          <!-- LIVE ORDER BOOK, LIQUIDITY WALLS & ORDER FLOW MAP -->
+          <div class="orderflow-box" id="orderFlowBox">
+            <div class="validator-top">
+              <span class="validator-title">LIVE ORDER BOOK &amp; LIQUIDITY FLOW MAP</span>
+              <span class="tag tag-gold mono" id="ofBiasBadge">LOADING</span>
+            </div>
+            <div class="of-bar-wrap">
+              <div class="of-bar-labels mono">
+                <span class="text-green" id="ofBidPct">BIDS --%</span>
+                <span id="ofDeltaVal">FLOW DELTA: --</span>
+                <span class="text-red" id="ofAskPct">ASKS --%</span>
+              </div>
+              <div class="of-bar-track">
+                <div class="of-bar-bid" id="ofBidBar" style="width: 50%"></div>
+                <div class="of-bar-ask" id="ofAskBar" style="width: 50%"></div>
+              </div>
+            </div>
+            <div class="of-walls-row mono" id="ofWallsRow">Scanning L2 bid/ask liquidity walls...</div>
+          </div>
+
           <!-- 6-TAB SIGNAL & MULTI-TIMEFRAME HUB (Primary | Alt | All Signals | Hit TPs 3+ | By Date | MTF Trends) -->
           <div class="signal-tabs" id="signalTabs">
-            <button type="button" class="signal-tab-btn active" data-tab="primary">Primary (&ge;85%)</button>
+            <button type="button" class="signal-tab-btn active" data-tab="primary">Primary (&gt;84%)</button>
             <button type="button" class="signal-tab-btn" data-tab="alternate">Alt (75–84%)</button>
             <button type="button" class="signal-tab-btn" data-tab="all">All Signals <span class="tab-count mono" id="allSignalsCount">0</span></button>
             <button type="button" class="signal-tab-btn" data-tab="hittps">Hit TPs 3+ <span class="tab-count green mono" id="hitTpsCount">0</span></button>
-            <button type="button" class="signal-tab-btn" data-tab="bydate">By Date <span class="tab-count mono" id="byDateCount">0</span></button>
+            <button type="button" class="signal-tab-btn" data-tab="bydate">History / Date <span class="tab-count mono" id="byDateCount">0</span></button>
             <button type="button" class="signal-tab-btn" data-tab="trends">MTF Trends</button>
           </div>
 
-          <!-- TAB 1 & 2: PRIMARY (>=85%) / ALTERNATE (75-84%) / SELECTED SIGNAL CARD -->
+          <!-- TAB 1 & 2: PRIMARY (>84% / BT >85% / >=90%) / ALTERNATE (75-84%) -->
           <div id="signalPlanTabPane">
             <div class="signal-lock-bar" id="signalLockBar">
               <div class="lock-left">
-                <span class="lock-pill" id="signalLockPill">&#127760; GLOBAL SIGNAL (&ge;85% PRIMARY)</span>
+                <span class="lock-pill" id="signalLockPill">&#127760; PRIMARY SIGNAL (BT &gt;85% / &ge;90% PRIORITY)</span>
                 <span class="lock-meta mono" id="signalLockTime">--</span>
               </div>
               <div style="display:flex; gap:5px; align-items:center;">
-                <span class="tag tag-gold mono" id="signalQuotaMini">0/7</span>
+                <span class="tag tag-cyan mono" id="signalQuotaMini">&#8734; UNLIMITED</span>
               </div>
             </div>
 
@@ -556,6 +576,9 @@
                 </div>
               </div>
 
+              <!-- SIGNAL LIFECYCLE HISTORY (MACHINE LOCAL TIMESTAMPS: GIVEN -> ENTRY -> TP1..TP4 / SL FAIL) -->
+              <div class="lifecycle-strip" id="planLifecycleBox"></div>
+
               <div class="plan-notes">
                 <div><strong>Trigger:</strong> <span id="planTrigger">--</span></div>
                 <div><strong>Invalidation:</strong> <span id="planInvalidation">--</span></div>
@@ -568,10 +591,10 @@
             </div>
           </div>
 
-          <!-- TAB 3: MULTIPLE SIGNALS SELECTOR (SEPARATED OPEN vs HIT-TP SIGNALS) -->
+          <!-- TAB 3: MULTIPLE SIGNALS SELECTOR (PRIORITY: BT >85% -> >=90% -> >84% -> ALT 75-84%) -->
           <div id="allSignalsTabPane" class="hidden">
             <div class="tab-pane-intro">
-              <span>All qualifying <strong>Trendline + RSI</strong> signals (&ge;85% Primary &amp; 75–84% Alternate). Hit-TP signals are separated with tick marks (&#10003; per TP hit). Click <strong>Select &amp; Pin</strong> on any signal.</span>
+              <span>Unlimited qualifying signals prioritized by <strong>Backtest &gt;85%</strong> &rarr; <strong>&ge;90%</strong> &rarr; <strong>&gt;84% Primary</strong> &rarr; <strong>75–84% Alternate</strong> (Trendline + RSI + Order Flow).</span>
             </div>
             <div class="all-signals-list" id="allSignalsList"></div>
           </div>
@@ -579,14 +602,20 @@
           <!-- TAB 4: DEDICATED HIT TPs (3+ / ALMOST 3 HIT TPs) -->
           <div id="hitTpsTabPane" class="hidden">
             <div class="tab-pane-intro">
-              <span>Dedicated tracker for signals that hit <strong>3/4 or 4/4 TPs</strong> (&#10003;&#10003;&#10003; / &#10003;&#10003;&#10003;&#10003;) or are <strong>Almost 3 Hit TPs</strong>, plus 1–2 TP hits separated below.</span>
+              <span>Dedicated tracker for signals that hit <strong>3/4 or 4/4 TPs</strong> (&#10003;&#10003;&#10003; / &#10003;&#10003;&#10003;&#10003;) or are <strong>Almost 3 Hit TPs</strong>, with exact local hit timestamps.</span>
             </div>
             <div class="all-signals-list" id="hitTpsList"></div>
           </div>
 
-          <!-- TAB 5: DATE-WISE SIGNALS (SEPARATE SUB-TAB FOR EACH DATE) -->
+          <!-- TAB 5: DATE-WISE FULL HISTORY (WINS + ACTIVE + FAILED SL-HIT SIGNALS WITH TIMESTAMPS) -->
           <div id="byDateTabPane" class="hidden">
             <div class="date-subtabs" id="dateSubTabs"></div>
+            <div class="segmented small" id="historyFilterToggle" style="margin-bottom:8px;">
+              <button type="button" data-hfilter="ALL" class="active">All History</button>
+              <button type="button" data-hfilter="HITS">Hit TPs (&#10003;)</button>
+              <button type="button" data-hfilter="FAILED">Failed / SL Hit (&#10007;)</button>
+              <button type="button" data-hfilter="ACTIVE">Active</button>
+            </div>
             <div class="date-summary-bar mono" id="dateSummaryBar"></div>
             <div class="all-signals-list" id="byDateSignalsList"></div>
           </div>

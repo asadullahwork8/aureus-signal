@@ -10,7 +10,8 @@ const state = {
   timeframe: "15m",
   activeSignalTab: "primary", // "primary" | "alternate" | "all" | "hittps" | "bydate" | "trends"
   selectedSignalId: null,     // user-picked signal ID
-  selectedDateIso: null,      // active date tab in "By Date" view
+  selectedDateIso: null,      // active date tab in "History / Date" view (machine local date!)
+  historyFilter: "ALL",       // "ALL" | "HITS" | "FAILED" | "ACTIVE"
   calcSide: "SELL",
   newsFilter: "ALL",
   watchlist: loadWatchlist(),
@@ -18,6 +19,52 @@ const state = {
   customEval: null,
 };
 window.state = state;
+
+// ---- MACHINE LOCAL TIME FORMATTERS (NEVER SERVER UTC!) ----
+function toEpochMs(ts) {
+  if (!ts) return null;
+  const n = Number(ts);
+  if (Number.isNaN(n) || n <= 0) return null;
+  return n < 1e12 ? n * 1000 : n;
+}
+
+function fmtMachineClock(d = new Date()) {
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+function fmtMachineDateTime(ts) {
+  const ms = toEpochMs(ts);
+  if (!ms) return "--";
+  const d = new Date(ms);
+  return d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+function fmtMachineShortTime(ts) {
+  const ms = toEpochMs(ts);
+  if (!ms) return "--";
+  const d = new Date(ms);
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function getMachineDateIso(ts) {
+  const ms = toEpochMs(ts) || Date.now();
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function getMachineDateLabel(dateIso) {
+  const todayIso = getMachineDateIso(Date.now());
+  const yestIso = getMachineDateIso(Date.now() - 86400000);
+  const [y, m, d] = dateIso.split("-").map(Number);
+  const dt = new Date(y, (m || 1) - 1, d || 1);
+  const shortLbl = dt.toLocaleDateString([], { month: "short", day: "numeric" });
+  if (dateIso === todayIso) return `Today (${shortLbl})`;
+  if (dateIso === yestIso) return `Yesterday (${shortLbl})`;
+  return shortLbl;
+}
 
 const CHART_OVERLAYS_KEY = "aureus_chart_overlays_v6";
 const DEFAULT_CHART_OVERLAYS = {
@@ -92,34 +139,43 @@ function getOrPinPrimarySignal(a) {
 
   // If a signal is ALREADY pinned in the main Primary tab, NEVER change it until user selects another!
   if (pinned && pinned.has_active_signal && pinned.plan) {
-    // Sync only live hit progress & daily count if the same signal_id is in fresh server response
-    const freshMatch = (Array.isArray(a.all_signals) ? a.all_signals : []).find(
-      (s) => s.signal_id === pinned.signal_id
-    );
+    // Sync live progress & lifecycle timestamps if same signal_id is in fresh server response
+    const freshPool = [...(a.all_signals || []), ...(a.signal_history || [])];
+    const freshMatch = freshPool.find((s) => s.signal_id === pinned.signal_id);
     if (freshMatch && freshMatch.progress) {
-      const p = pinned.progress || { tp1Hit: false, tp2Hit: false, tp3Hit: false, tp4Hit: false, slHit: false, status: "ACTIVE" };
+      const p = pinned.progress || { entryHit: false, tp1Hit: false, tp2Hit: false, tp3Hit: false, tp4Hit: false, slHit: false, failed: false, status: "ACTIVE" };
       const fp = freshMatch.progress;
+      const lc = pinned.lifecycle || (pinned.lifecycle = { given_ts: pinned.given_ts || pinned.locked_timestamp });
+      const flc = freshMatch.lifecycle || {};
+      p.entryHit = !!(p.entryHit || fp.entryHit);
       p.tp1Hit = !!(p.tp1Hit || fp.tp1Hit);
       p.tp2Hit = !!(p.tp2Hit || fp.tp2Hit);
       p.tp3Hit = !!(p.tp3Hit || fp.tp3Hit);
       p.tp4Hit = !!(p.tp4Hit || fp.tp4Hit);
       p.slHit = !!(p.slHit || (!p.tp1Hit && fp.slHit));
+      p.failed = !!(p.failed || p.slHit || fp.failed);
       if (p.tp4Hit || fp.status === "COMPLETED") p.status = "COMPLETED";
-      else if (p.slHit) p.status = "STOPPED";
+      else if (p.slHit || p.failed) p.status = "FAILED";
       else if (fp.status === "BE_CLOSED") p.status = "BE_CLOSED";
+      ["entry_hit_ts", "tp1_hit_ts", "tp2_hit_ts", "tp3_hit_ts", "tp4_hit_ts", "sl_hit_ts"].forEach((k) => {
+        if (!lc[k] && flc[k]) lc[k] = flc[k];
+      });
       pinned.progress = p;
+      pinned.failed = p.failed;
+      pinned.tp_hits_count = (p.tp1Hit ? 1 : 0) + (p.tp2Hit ? 1 : 0) + (p.tp3Hit ? 1 : 0) + (p.tp4Hit ? 1 : 0);
       map[key] = pinned;
       savePinnedSignalsMap(map);
     }
-    pinned.daily_count = a.shared_signal?.daily_count ?? pinned.daily_count ?? 0;
     pinned.is_pinned = true;
     return pinned;
   }
 
-  // Otherwise, pin the #1 highest-accuracy Primary (>=85%) signal automatically!
+  // Otherwise, pin the #1 priority Primary signal (Backtest >85% -> >=90% -> >84%) automatically!
   const freshPrimary = a.shared_signal;
   if (freshPrimary && freshPrimary.has_active_signal && freshPrimary.plan) {
     const copy = JSON.parse(JSON.stringify(freshPrimary));
+    // Stamp exact machine time if newly given right now (if no prior given_ts)
+    if (!copy.given_ts) copy.given_ts = Math.floor(Date.now() / 1000);
     copy.is_pinned = true;
     map[key] = copy;
     savePinnedSignalsMap(map);
@@ -130,11 +186,9 @@ function getOrPinPrimarySignal(a) {
 
 function getSharedOfficialSignal(a) {
   if (!a) return null;
-  // If viewing Alternate (75-84%) tab, show the Alternate plan without overwriting the pinned Primary!
   if (state.activeSignalTab === "alternate") {
     return a.alternate_signal || null;
   }
-  // Main Primary tab ALWAYS holds the pinned highest-accuracy signal until user explicitly selects another!
   return getOrPinPrimarySignal(a);
 }
 
@@ -148,29 +202,46 @@ function updateLiveSharedProgress(livePrice) {
   const sig = getSharedOfficialSignal(a);
   if (!livePrice || !sig || !sig.plan) return;
   const plan = sig.plan;
-  const prog = sig.progress || (sig.progress = { tp1Hit: false, tp2Hit: false, tp3Hit: false, tp4Hit: false, slHit: false, status: "ACTIVE" });
-  if (prog.status === "COMPLETED" || prog.status === "STOPPED" || prog.status === "BE_CLOSED") return;
+  const prog = sig.progress || (sig.progress = { entryHit: false, tp1Hit: false, tp2Hit: false, tp3Hit: false, tp4Hit: false, slHit: false, failed: false, status: "ACTIVE" });
+  const lc = sig.lifecycle || (sig.lifecycle = { given_ts: sig.given_ts || Math.floor(Date.now() / 1000) });
+  if (prog.status === "COMPLETED" || prog.status === "FAILED" || prog.status === "STOPPED" || prog.status === "BE_CLOSED") return;
 
   const p = Number(livePrice);
+  const nowSec = Math.floor(Date.now() / 1000);
   const isBuy = plan.side === "BUY";
   let changed = false;
 
+  // Track exact machine time when Entry Zone hits
+  if (!prog.entryHit && Array.isArray(plan.entry_zone)) {
+    const [ezLo, ezHi] = [Math.min(...plan.entry_zone), Math.max(...plan.entry_zone)];
+    if (p >= ezLo && p <= ezHi) {
+      prog.entryHit = true;
+      lc.entry_hit_ts = nowSec;
+      changed = true;
+    }
+  }
+
   if (!prog.tp1Hit && (isBuy ? p <= plan.stop_loss : p >= plan.stop_loss)) {
     prog.slHit = true;
-    prog.status = "STOPPED";
+    prog.failed = true;
+    prog.status = "FAILED";
+    lc.sl_hit_ts = nowSec;
+    sig.failed = true;
     changed = true;
   } else {
-    if (!prog.tp1Hit && (isBuy ? p >= plan.tp1 : p <= plan.tp1)) { prog.tp1Hit = true; changed = true; }
-    if (!prog.tp2Hit && (isBuy ? p >= plan.tp2 : p <= plan.tp2)) { prog.tp2Hit = true; changed = true; }
-    if (!prog.tp3Hit && (isBuy ? p >= plan.tp3 : p <= plan.tp3)) { prog.tp3Hit = true; changed = true; }
+    if (!prog.tp1Hit && (isBuy ? p >= plan.tp1 : p <= plan.tp1)) { prog.tp1Hit = true; lc.tp1_hit_ts = nowSec; changed = true; }
+    if (!prog.tp2Hit && (isBuy ? p >= plan.tp2 : p <= plan.tp2)) { prog.tp2Hit = true; lc.tp2_hit_ts = nowSec; changed = true; }
+    if (!prog.tp3Hit && (isBuy ? p >= plan.tp3 : p <= plan.tp3)) { prog.tp3Hit = true; lc.tp3_hit_ts = nowSec; changed = true; }
     if (plan.tp4 && !prog.tp4Hit && (isBuy ? p >= plan.tp4 : p <= plan.tp4)) {
       prog.tp4Hit = true;
+      lc.tp4_hit_ts = nowSec;
       prog.status = "COMPLETED";
       changed = true;
     }
   }
 
   if (changed) {
+    sig.tp_hits_count = (prog.tp1Hit ? 1 : 0) + (prog.tp2Hit ? 1 : 0) + (prog.tp3Hit ? 1 : 0) + (prog.tp4Hit ? 1 : 0);
     if (sig.is_pinned) {
       setPinnedPrimarySignal(sig);
     }
@@ -202,16 +273,47 @@ let prevBinanceLive = null;
 let prevBybitLive = null;
 let liveSpotGoldPrice = null;
 
+const WATCHLIST_KEY_V2 = "aureus_watchlist_v2";
+const WATCHLIST_REMOVED_KEY_V2 = "aureus_watchlist_removed_v2";
+
+function loadRemovedWatchlist() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(WATCHLIST_REMOVED_KEY_V2) || "[]");
+    if (Array.isArray(raw)) return raw;
+  } catch (_) {}
+  return [];
+}
+
+function saveRemovedWatchlist(list) {
+  try {
+    localStorage.setItem(WATCHLIST_REMOVED_KEY_V2, JSON.stringify(list));
+  } catch (_) {}
+}
+
 function loadWatchlist() {
   try {
-    const saved = JSON.parse(localStorage.getItem("aureus_watchlist") || "null");
-    if (Array.isArray(saved) && saved.length > 0) return saved;
+    // If user already has a saved watchlist in v2, respect it 100% — NEVER re-add deleted defaults!
+    const rawV2 = localStorage.getItem(WATCHLIST_KEY_V2);
+    if (rawV2 !== null) {
+      const parsed = JSON.parse(rawV2);
+      if (Array.isArray(parsed)) return parsed;
+    }
+    // Migrate legacy watchlist once, respecting removed list
+    const removed = new Set(loadRemovedWatchlist());
+    const legacy = JSON.parse(localStorage.getItem("aureus_watchlist") || "null");
+    if (Array.isArray(legacy) && legacy.length > 0) {
+      const cleaned = legacy.filter((c) => !removed.has(c));
+      localStorage.setItem(WATCHLIST_KEY_V2, JSON.stringify(cleaned));
+      return cleaned;
+    }
+    const initList = DEFAULT_WATCHLIST.filter((c) => !removed.has(c));
+    return initList.length ? initList : ["GOLD"];
   } catch (_) {}
   return [...DEFAULT_WATCHLIST];
 }
 
 function saveWatchlist() {
-  localStorage.setItem("aureus_watchlist", JSON.stringify(state.watchlist));
+  localStorage.setItem(WATCHLIST_KEY_V2, JSON.stringify(state.watchlist));
 }
 
 function fmtPrice(val, decimals = 2) {
@@ -338,9 +440,9 @@ function updateLiveBanner(spotGold, tickers, serverTimeUtc) {
   const isGold = state.asset === "GOLD";
   const dec = state.data?.analysis?.price_decimals ?? 2;
 
-  if (serverTimeUtc) {
-    document.getElementById("liveTickClock").textContent = serverTimeUtc;
-  }
+  // Always show user's own local MACHINE clock (never server UTC!)
+  const clkEl = document.getElementById("liveTickClock");
+  if (clkEl) clkEl.textContent = `${fmtMachineClock()} LOCAL`;
 
   // 1. Live Spot Gold (XAU/USD) & Left Hero Sync
   const bTick = (state.market === "futures" && tickers?.binance_futures)
@@ -851,17 +953,25 @@ function updateExchangeOptionsForAsset() {
 function renderWatchlist() {
   const wrap = document.getElementById("watchlistPills");
   wrap.innerHTML = "";
+  const canRemove = state.watchlist.length > 1;
   state.watchlist.forEach((sym) => {
     const btn = document.createElement("div");
     btn.className = `coin-pill ${state.asset === sym ? "active" : ""}`;
     btn.innerHTML = `<span>${sym === "GOLD" ? "GOLD (XAU / PAXG)" : sym}</span>` +
-      (sym !== "GOLD" ? `<span class="remove-x" title="Remove">&times;</span>` : "");
+      (canRemove ? `<span class="remove-x" title="Remove permanently">&times;</span>` : "");
     btn.addEventListener("click", (e) => {
       if (e.target.classList.contains("remove-x")) {
+        if (state.watchlist.length <= 1) return;
         state.watchlist = state.watchlist.filter((c) => c !== sym);
         saveWatchlist();
+        // Remember removed coin permanently so it is NEVER re-added as a default!
+        const rem = loadRemovedWatchlist();
+        if (!rem.includes(sym)) {
+          rem.push(sym);
+          saveRemovedWatchlist(rem);
+        }
         if (state.asset === sym) {
-          state.asset = "GOLD";
+          state.asset = state.watchlist[0] || "GOLD";
           hasFittedCurrentView = false;
         }
         updateExchangeOptionsForAsset();
@@ -1120,16 +1230,19 @@ function renderSignalAndPlan(a) {
     }
   }
 
-  // Update All Signals, Hit TPs (3+) & By Date tab counts & render tabs cleanly
+  // Render Live Order Book, Liquidity Walls & Order Flow Map
+  renderOrderFlowBox(a);
+
+  // Update All Signals, Hit TPs (3+) & History/Date tab counts & render tabs cleanly
   const allSigs = Array.isArray(a.all_signals) ? a.all_signals : [];
   const topHitSigs = Array.isArray(a.top_hit_tp_signals) ? a.top_hit_tp_signals : [];
-  const byDateGroups = Array.isArray(a.signals_by_date) ? a.signals_by_date : [];
+  const histSigs = Array.isArray(a.signal_history) ? a.signal_history : allSigs;
   const cntEl = document.getElementById("allSignalsCount");
   if (cntEl) cntEl.textContent = String(allSigs.length);
   const hitCntEl = document.getElementById("hitTpsCount");
   if (hitCntEl) hitCntEl.textContent = String(topHitSigs.length);
   const dateCntEl = document.getElementById("byDateCount");
-  if (dateCntEl) dateCntEl.textContent = String(byDateGroups.length);
+  if (dateCntEl) dateCntEl.textContent = String(histSigs.length);
 
   renderAllSignalsTab(a);
   renderHitTpsTab(a);
@@ -1144,7 +1257,7 @@ function renderSignalAndPlan(a) {
   const plan = hasSig ? shared.plan : null;
   const prog = shared?.progress || {};
 
-  // Update Global Shared Signal status bar
+  // Update Global Shared Signal status bar (MACHINE LOCAL TIME!)
   const lockBar = document.getElementById("signalLockBar");
   const lockPill = document.getElementById("signalLockPill");
   const lockTime = document.getElementById("signalLockTime");
@@ -1154,22 +1267,25 @@ function renderSignalAndPlan(a) {
       const curSc = shared?.setup_score ?? a.sniper?.gate?.confluence_score ?? 0;
       if (isAltTab) {
         lockPill.innerHTML = `&#9203; NO ALTERNATE PLAN (75–84%) RIGHT NOW`;
-        lockTime.textContent = `Current Setup ${curSc}% · Check Primary (≥85%) or All Signals tab`;
+        lockTime.textContent = `Current Setup ${curSc}% · Check Primary (>84%) or All Signals`;
       } else {
-        lockPill.innerHTML = `&#9203; STANDBY · PRIMARY GATE &ge;85%`;
-        lockTime.textContent = `Current Setup ${curSc}% (< 85% Primary · 75–84% goes to Alternate)`;
+        lockPill.innerHTML = `&#9203; STANDBY · PRIORITY &ge;90% / PRIMARY &gt;84%`;
+        lockTime.textContent = `Current Setup ${curSc}% · Backtest >85% setups auto-promote to Primary`;
       }
     } else {
-      const tierBadge = shared.tier === "ALTERNATE" ? "ALTERNATE 75–84%" : "PRIMARY ≥85%";
-      const pinNote = !isAltTab ? "📌 LOCKED · " : "";
-      const sigTag = `${pinNote}${shared.signal_id || "GLOBAL"} · ${shared.locked_at_utc || "SYNCED"} (${shared.setup_score || 85}%)`;
+      const btTag = shared.backtest_ratio > 0 ? ` · BT ${shared.backtest_ratio}%` : "";
+      const tierBadge = shared.backtest_promoted
+        ? `BT ${shared.backtest_ratio}% PRIMARY`
+        : (shared.setup_score >= 90 ? "PRIORITY ≥90%" : (shared.tier === "ALTERNATE" ? "ALT 75–84%" : "PRIMARY >84%"));
+      const givenStr = fmtMachineDateTime(shared.given_ts || shared.locked_timestamp);
+      const sigTag = `${!isAltTab ? "📌 " : ""}${shared.signal_id} · Given ${givenStr} (${shared.setup_score}%${btTag})`;
       if (prog.status === "COMPLETED" || prog.tp4Hit || prog.tp3Hit) {
         lockBar.classList.add("completed");
         lockPill.innerHTML = `&#127942; ${tierBadge} · TP3/TP4 HIT (Locked Until You Select Other)`;
         lockTime.textContent = sigTag;
-      } else if (prog.status === "STOPPED" || prog.slHit) {
+      } else if (prog.failed || prog.status === "FAILED" || prog.status === "STOPPED" || prog.slHit) {
         lockBar.classList.add("stopped");
-        lockPill.innerHTML = `&#128721; ${tierBadge} · SL HIT (Select Another in All Signals)`;
+        lockPill.innerHTML = `&#10060; ${tierBadge} · FAILED (SL HIT)`;
         lockTime.textContent = sigTag;
       } else if (prog.status === "BE_CLOSED") {
         lockBar.classList.add("completed");
@@ -1264,6 +1380,75 @@ function renderSignalAndPlan(a) {
 
   document.getElementById("planTrigger").textContent = plan.trigger;
   document.getElementById("planInvalidation").textContent = plan.invalidation;
+
+  // Render exact machine-time Lifecycle Timeline inside Primary/Alternate Plan card
+  const lcBox = document.getElementById("planLifecycleBox");
+  if (lcBox) {
+    lcBox.innerHTML = buildLifecycleHtml(shared);
+  }
+}
+
+function renderOrderFlowBox(a) {
+  const of = a.order_flow || {};
+  const badge = document.getElementById("ofBiasBadge");
+  const bidLbl = document.getElementById("ofBidPct");
+  const askLbl = document.getElementById("ofAskPct");
+  const deltaLbl = document.getElementById("ofDeltaVal");
+  const bidBar = document.getElementById("ofBidBar");
+  const askBar = document.getElementById("ofAskBar");
+  const wallsEl = document.getElementById("ofWallsRow");
+  const dec = a.price_decimals ?? 2;
+
+  if (!of.available) {
+    if (badge) { badge.textContent = "OFFLINE"; badge.className = "tag tag-gold mono"; }
+    if (wallsEl) wallsEl.textContent = of.summary || "Order book depth temporarily unavailable.";
+    return;
+  }
+
+  if (badge) {
+    badge.textContent = `${of.liquidity_bias} (${of.order_flow_score >= 0 ? "+" : ""}${of.order_flow_score})`;
+    badge.className = `tag mono ${of.liquidity_bias === "BULLISH" ? "tag-green" : (of.liquidity_bias === "BEARISH" ? "tag-red" : "tag-gold")}`;
+  }
+  if (bidLbl) bidLbl.textContent = `BIDS ${of.bid_pct}% (${fmtCompactUsd(of.bid_vol_usd)})`;
+  if (askLbl) askLbl.textContent = `ASKS ${of.ask_pct}% (${fmtCompactUsd(of.ask_vol_usd)})`;
+  if (deltaLbl) {
+    deltaLbl.textContent = `FLOW DELTA: ${of.order_flow_delta_pct >= 0 ? "+" : ""}${of.order_flow_delta_pct}%`;
+    deltaLbl.style.color = of.order_flow_delta_pct >= 0 ? "#34d399" : "#f87171";
+  }
+  if (bidBar) bidBar.style.width = `${Math.max(5, Math.min(95, of.bid_pct))}%`;
+  if (askBar) askBar.style.width = `${Math.max(5, Math.min(95, of.ask_pct))}%`;
+
+  if (wallsEl) {
+    const bWall = of.bid_walls?.[0];
+    const aWall = of.ask_walls?.[0];
+    wallsEl.innerHTML = `
+      <span class="text-green">&#9650; Bid Wall: ${bWall ? `$${fmtPrice(bWall.price, dec)} (${fmtCompactUsd(bWall.usd)})` : "--"}</span>
+      <span class="text-red">&#9660; Ask Wall: ${aWall ? `$${fmtPrice(aWall.price, dec)} (${fmtCompactUsd(aWall.usd)})` : "--"}</span>
+      <span style="color:var(--text-muted);">${of.source}</span>
+    `;
+  }
+}
+
+function buildLifecycleHtml(s) {
+  if (!s) return "";
+  const lc = s.lifecycle || {};
+  const pr = s.progress || {};
+  const givenTs = lc.given_ts || s.given_ts || s.locked_timestamp;
+  const chips = [];
+  chips.push(`<span class="lc-chip given">&#128228; Given: ${fmtMachineDateTime(givenTs)}</span>`);
+  if (lc.entry_hit_ts) {
+    chips.push(`<span class="lc-chip entry">&#127919; Entry Hit: ${fmtMachineDateTime(lc.entry_hit_ts)}</span>`);
+  } else if (pr.status === "ACTIVE") {
+    chips.push(`<span class="lc-chip">Entry: Pending</span>`);
+  }
+  if (pr.tp1Hit) chips.push(`<span class="lc-chip hit">&#10003; TP1: ${lc.tp1_hit_ts ? fmtMachineDateTime(lc.tp1_hit_ts) : "Hit"}</span>`);
+  if (pr.tp2Hit) chips.push(`<span class="lc-chip hit">&#10003; TP2: ${lc.tp2_hit_ts ? fmtMachineDateTime(lc.tp2_hit_ts) : "Hit"}</span>`);
+  if (pr.tp3Hit) chips.push(`<span class="lc-chip hit">&#10003; TP3: ${lc.tp3_hit_ts ? fmtMachineDateTime(lc.tp3_hit_ts) : "Hit"}</span>`);
+  if (pr.tp4Hit) chips.push(`<span class="lc-chip hit">&#10003; TP4: ${lc.tp4_hit_ts ? fmtMachineDateTime(lc.tp4_hit_ts) : "Hit"}</span>`);
+  if (s.failed || pr.failed || pr.slHit || pr.status === "FAILED") {
+    chips.push(`<span class="lc-chip fail">&#10007; SL FAILED: ${lc.sl_hit_ts ? fmtMachineDateTime(lc.sl_hit_ts) : "Stopped"}</span>`);
+  }
+  return chips.join("");
 }
 
 function syncSignalTabVisibility() {
@@ -1294,23 +1479,33 @@ function buildSignalChoiceCardHtml(s, dec, activeSig) {
   const p = s.plan;
   const pr = s.progress || {};
   const hits = getTpHitCount(s);
+  const isFailed = !!(s.failed || pr.failed || pr.slHit || pr.status === "FAILED");
   const isSelected = activeSig && activeSig.signal_id === s.signal_id;
-  const tierCls = s.tier === "PRIMARY" ? "tag-green" : "tag-gold";
-  const tierTxt = s.tier === "PRIMARY" ? `PRIMARY ${s.setup_score}%` : `ALT ${s.setup_score}%`;
+  const tierCls = s.backtest_promoted ? "tag-cyan" : (s.tier === "PRIMARY" ? "tag-green" : "tag-gold");
+  const tierTxt = s.backtest_promoted
+    ? `BT ${s.backtest_ratio}% PRIMARY`
+    : (s.setup_score >= 90 ? `PRIORITY ${s.setup_score}%` : (s.tier === "PRIMARY" ? `PRIMARY ${s.setup_score}%` : `ALT ${s.setup_score}%`));
 
   let ticksHtml = `<span class="tp-ticks-badge zero mono">0/4 TPs</span>`;
-  if (hits > 0) {
+  if (isFailed) {
+    ticksHtml = `<span class="tp-ticks-badge failed mono">&#10007; FAILED (SL HIT)</span>`;
+  } else if (hits > 0) {
     const ticks = "✓".repeat(hits);
     const almostLbl = (hits === 2 && s.almost_3_tps) ? " · ALMOST 3" : "";
     ticksHtml = `<span class="tp-ticks-badge ${almostLbl ? "almost" : ""} mono" title="${hits} of 4 TPs hit">${ticks} ${hits}/4${almostLbl}</span>`;
   }
 
+  const btPill = (s.backtest_ratio && s.backtest_ratio > 0)
+    ? `<span class="tag ${s.backtest_ratio > 85 ? "tag-green" : "tag-gold"} mono">BT ${s.backtest_ratio}%</span>`
+    : "";
+
   return `
-    <div class="sig-choice-card ${isSelected ? "selected" : ""}">
+    <div class="sig-choice-card ${isSelected ? "selected" : ""} ${isFailed ? "failed-card" : ""}">
       <div class="sig-choice-top">
         ${ticksHtml}
         <span class="plan-side-badge ${p.side}" style="font-size:10px; padding:2px 7px;">${p.side}</span>
         <span class="tag tag-cyan mono">${s.timeframe.toUpperCase()}</span>
+        ${btPill}
         <span class="tag ${tierCls} mono" style="margin-left:auto;">${tierTxt}</span>
       </div>
       <div class="tp-dot-strip">
@@ -1319,13 +1514,14 @@ function buildSignalChoiceCardHtml(s, dec, activeSig) {
         <span class="tp-dot ${pr.tp3Hit ? "hit" : ""}">TP3 ${pr.tp3Hit ? "✓" : ""} $${fmtPrice(p.tp3, dec)}</span>
         ${p.tp4 ? `<span class="tp-dot ${pr.tp4Hit ? "hit" : ""}">TP4 ${pr.tp4Hit ? "✓" : ""} $${fmtPrice(p.tp4, dec)}</span>` : ""}
       </div>
+      <div class="lifecycle-strip">${buildLifecycleHtml(s)}</div>
       <div class="sig-choice-levels mono">
         <div><span style="color:var(--text-muted)">ENTRY:</span> $${fmtPrice(p.entry_mid, dec)}</div>
         <div class="text-red"><span>SL:</span> $${fmtPrice(p.stop_loss, dec)}</div>
         <div class="text-gold"><span>SCORE:</span> ${s.setup_score}%</div>
       </div>
       <div class="sig-choice-foot">
-        <span>${s.reason_summary || "Trendline + RSI"} · ${s.locked_at_utc}</span>
+        <span>${s.reason_summary || "Trendline + RSI + Order Flow"}</span>
         <button type="button" class="${isSelected ? "btn-gold" : "mini-btn"} select-sig-btn" data-sig-id="${s.signal_id}">
           ${isSelected ? "📌 Pinned in Primary" : "Select & Pin"}
         </button>
@@ -1419,15 +1615,41 @@ function renderByDateTab(a) {
   const listEl = document.getElementById("byDateSignalsList");
   if (!tabsEl || !listEl) return;
 
-  const groups = Array.isArray(a.signals_by_date) ? a.signals_by_date : [];
-  if (!groups.length) {
+  // Group ALL historical signals (Wins + Active + FAILED SL-hit) using the USER'S MACHINE LOCAL DATE!
+  const pool = Array.isArray(a.signal_history) && a.signal_history.length
+    ? a.signal_history
+    : (Array.isArray(a.signals_by_date) ? a.signals_by_date.flatMap((g) => g.signals || []) : []);
+
+  if (!pool.length) {
     tabsEl.innerHTML = "";
     if (barEl) barEl.textContent = "No dated signals available yet.";
     listEl.innerHTML = `<div class="alert-empty">No qualifying ≥75% signals recorded yet.</div>`;
     return;
   }
 
-  // Keep currently chosen date tab if still present; otherwise default to newest date
+  const byLocalDate = {};
+  pool.forEach((s) => {
+    const iso = getMachineDateIso(s.given_ts || s.locked_timestamp);
+    if (!byLocalDate[iso]) byLocalDate[iso] = [];
+    byLocalDate[iso].push(s);
+  });
+
+  const groups = Object.keys(byLocalDate)
+    .sort((x, y) => (x < y ? 1 : -1))
+    .slice(0, 12)
+    .map((iso) => {
+      const sigs = byLocalDate[iso].sort((x, y) => (y.given_ts || 0) - (x.given_ts || 0));
+      return {
+        date_iso: iso,
+        date_label: getMachineDateLabel(iso),
+        count: sigs.length,
+        hit_count: sigs.filter((x) => getTpHitCount(x) >= 1).length,
+        top3_count: sigs.filter((x) => getTpHitCount(x) >= 3).length,
+        failed_count: sigs.filter((x) => x.failed || x.progress?.slHit || x.progress?.status === "FAILED").length,
+        signals: sigs,
+      };
+    });
+
   if (!state.selectedDateIso || !groups.some((g) => g.date_iso === state.selectedDateIso)) {
     state.selectedDateIso = groups[0].date_iso;
   }
@@ -1450,17 +1672,26 @@ function renderByDateTab(a) {
   const dec = a.price_decimals ?? 2;
   const activeSig = getOrPinPrimarySignal(a);
 
+  let shown = activeGroup.signals || [];
+  if (state.historyFilter === "HITS") {
+    shown = shown.filter((s) => getTpHitCount(s) >= 1);
+  } else if (state.historyFilter === "FAILED") {
+    shown = shown.filter((s) => s.failed || s.progress?.slHit || s.progress?.status === "FAILED");
+  } else if (state.historyFilter === "ACTIVE") {
+    shown = shown.filter((s) => s.progress?.status === "ACTIVE");
+  }
+
   if (barEl) {
     barEl.innerHTML = `
-      <span>&#128197; <strong>${activeGroup.date_label}</strong> (${activeGroup.date_iso})</span>
-      <span>Total: <strong>${activeGroup.count}</strong> · Hit TPs: <strong class="text-green">${activeGroup.hit_count}</strong> · 3+ TPs: <strong class="text-gold">${activeGroup.top3_count}</strong></span>
+      <span>&#128197; <strong>${activeGroup.date_label}</strong></span>
+      <span>Total: <strong>${activeGroup.count}</strong> · &#10003; TPs: <strong class="text-green">${activeGroup.hit_count}</strong> · &#10007; SL Fails: <strong class="text-red">${activeGroup.failed_count}</strong></span>
     `;
   }
 
-  listEl.innerHTML = (activeGroup.signals || [])
-    .map((s) => buildSignalChoiceCardHtml(s, dec, activeSig))
-    .join("");
-  wireSelectPinButtons(listEl, activeGroup.signals || []);
+  listEl.innerHTML = shown.length
+    ? shown.map((s) => buildSignalChoiceCardHtml(s, dec, activeSig)).join("")
+    : `<div class="alert-empty">No signals matching "${state.historyFilter}" on ${activeGroup.date_label}.</div>`;
+  wireSelectPinButtons(listEl, shown);
 }
 
 function renderMtfTrendsTab(a) {
@@ -1579,33 +1810,24 @@ function renderSniperPanel(a) {
   if (!sn) return;
   const dec = a.price_decimals ?? 2;
   const gate = sn.gate || {};
-  const shared = getSharedOfficialSignal(a);
-  const dailyCount = shared?.daily_count ?? 0;
-  const maxDaily = shared?.max_daily ?? 7;
+  const totalCount = Array.isArray(a.all_signals) ? a.all_signals.length : 0;
 
   const qBadge = document.getElementById("dailyQuotaBadge");
   if (qBadge) {
-    qBadge.textContent = `TODAY: ${dailyCount} / ${maxDaily} SIGNALS`;
-    qBadge.className = `tag mono ${dailyCount >= maxDaily ? "tag-red" : "tag-gold"}`;
+    qBadge.textContent = `∞ UNLIMITED (${totalCount} ACTIVE)`;
+    qBadge.className = "tag mono tag-cyan";
   }
   const qMini = document.getElementById("signalQuotaMini");
-  if (qMini) qMini.textContent = `${dailyCount}/${maxDaily}`;
+  if (qMini) qMini.textContent = "∞ UNLIMITED";
 
   const gBadge = document.getElementById("sniperGateBadge");
   if (gBadge) {
-    if (dailyCount >= maxDaily) {
-      gBadge.textContent = `DAILY CAP ${dailyCount}/${maxDaily} REACHED`;
-      gBadge.className = "tag tag-red mono";
-    } else {
-      gBadge.textContent = `${gate.grade || "SCANNING"} (${gate.confluence_score ?? 0}%)`;
-      gBadge.className = `tag mono ${gate.status === "SIGNAL_READY" ? "tag-green" : "tag-gold"}`;
-    }
+    gBadge.textContent = `${gate.grade || "SCANNING"} (${gate.confluence_score ?? 0}%)`;
+    gBadge.className = `tag mono ${gate.status === "PRIMARY_SIGNAL" ? "tag-green" : "tag-gold"}`;
   }
   const adv = document.getElementById("sniperAdvice");
   if (adv) {
-    adv.textContent = dailyCount >= maxDaily
-      ? "Max 7 global signals/day reached — standing down to protect capital until 00:00 UTC."
-      : (gate.advice || "");
+    adv.textContent = gate.advice || "";
   }
 
   // 6-Point Checklist
@@ -1849,7 +2071,7 @@ async function fetchDashboard(force = false) {
     const payload = await res.json();
     state.data = payload;
 
-    document.getElementById("updatedAt").textContent = payload.updated_at || "Live";
+    document.getElementById("updatedAt").textContent = `${fmtMachineClock()} Local`;
 
     const a = payload.analysis;
     if (!a || a.error) {
@@ -2106,6 +2328,15 @@ function bindEvents() {
     document.getElementById("calcPanel")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   });
 
+  document.querySelectorAll("#historyFilterToggle button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#historyFilterToggle button").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.historyFilter = btn.dataset.hfilter;
+      if (state.data?.analysis) renderByDateTab(state.data.analysis);
+    });
+  });
+
   bindAccordions();
 
   document.getElementById("addCoinForm").addEventListener("submit", (e) => {
@@ -2120,6 +2351,9 @@ function bindEvents() {
       state.watchlist.push(sym);
       saveWatchlist();
     }
+    // If user explicitly re-adds a previously removed coin, clear it from removed list
+    const rem = loadRemovedWatchlist().filter((c) => c !== sym);
+    saveRemovedWatchlist(rem);
     inp.value = "";
     state.asset = sym;
     hasFittedCurrentView = false;

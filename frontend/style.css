@@ -2194,6 +2194,98 @@ select:focus, input:focus {
   letter-spacing: 0;
 }
 
+.tp-ticks-badge.failed {
+  background: var(--red-dim);
+  color: #f87171;
+  border-color: rgba(239, 68, 68, 0.65);
+  letter-spacing: 0.3px;
+}
+
+.sig-choice-card.failed-card {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: linear-gradient(180deg, rgba(239, 68, 68, 0.08) 0%, var(--bg-card) 100%);
+}
+
+/* LIVE ORDER BOOK & LIQUIDITY FLOW MAP */
+.orderflow-box {
+  background: var(--bg-input);
+  border: 1px solid rgba(34, 211, 238, 0.32);
+  border-radius: var(--radius-sm);
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.of-bar-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.of-bar-labels {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: #cbd5e1;
+}
+
+.of-bar-track {
+  height: 8px;
+  border-radius: 99px;
+  overflow: hidden;
+  display: flex;
+  background: #0d1524;
+  border: 1px solid var(--border);
+}
+
+.of-bar-bid {
+  background: linear-gradient(90deg, #059669, #10b981);
+  height: 100%;
+  transition: width 0.35s ease;
+}
+
+.of-bar-ask {
+  background: linear-gradient(90deg, #dc2626, #ef4444);
+  height: 100%;
+  transition: width 0.35s ease;
+}
+
+.of-walls-row {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: space-between;
+}
+
+/* SIGNAL LIFECYCLE TIMELINE (MACHINE TIMESTAMPS) */
+.lifecycle-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 6px 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.lc-chip {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.08);
+  border: 1px solid var(--border);
+  color: #cbd5e1;
+}
+
+.lc-chip.given { border-color: rgba(56, 189, 248, 0.45); color: #7dd3fc; }
+.lc-chip.entry { border-color: rgba(245, 185, 66, 0.5); color: var(--gold); background: var(--gold-dim); }
+.lc-chip.hit { border-color: rgba(16, 185, 129, 0.55); color: #34d399; background: var(--green-dim); font-weight: 700; }
+.lc-chip.fail { border-color: rgba(239, 68, 68, 0.65); color: #f87171; background: var(--red-dim); font-weight: 700; }
+
 .tp-dot-strip {
   display: flex;
   gap: 5px;

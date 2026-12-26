@@ -698,6 +698,17 @@ def compute_mtf_trends(
     }
 
 
+TF_SECONDS_MAP = {
+    "1m": 60,
+    "5m": 300,
+    "15m": 900,
+    "30m": 1800,
+    "1h": 3600,
+    "4h": 14400,
+    "1d": 86400,
+}
+
+
 def scan_timeframe_signals(
     symbol: str,
     timeframe: str,
@@ -706,18 +717,24 @@ def scan_timeframe_signals(
     htf_bias: str = "NEUTRAL",
     htf_rsi: Optional[float] = None,
     pattern_dir: str = "NEUTRAL",
+    order_flow: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], int]:
     """
-    Deterministic Closed-Candle Signal Scanner powered by TRENDLINE + RSI (ZERO VWAP / ZERO CHoCH-BOS):
-    - Primary Tier:   setup_score >= 85%
-    - Alternate Tier: 75% <= setup_score <= 84%
-    - Below 75%:      Rejected (never emitted!)
-    Returns (all_qualifying_signals, today_utc_primary_count).
+    Deterministic Closed-Candle Signal Scanner powered by TRENDLINE + RSI + ORDER BOOK / LIQUIDITY FLOW:
+    - NO DAILY SIGNAL LIMIT (unlimited signals in both Primary & Alternate!)
+    - Signal Time = Exact Issued Time (candle close timestamp = c['time'] + tf_sec), formatted in user machine time!
+    - Full Lifecycle History: Given Time -> Entry Hit Time -> TP1/TP2/TP3/TP4 Hit Times OR FAILED (SL Hit) Time!
+    - Priority & Promotion:
+        * Backtest win ratio > 85% -> Promoted to PRIMARY & TOP PRIORITY!
+        * >= 90% -> Priority 1 Primary
+        * > 84% (>= 85%) -> Primary
+        * 75%–84% -> Alternate
     """
     n = len(candles)
     if n < 30:
         return [], 0
 
+    tf_sec = TF_SECONDS_MAP.get(timeframe, 900)
     is_intraday = timeframe in ("1m", "5m", "15m", "30m", "1h")
     closes = [c["close"] for c in candles]
     e21_arr = ema_series(closes, 21)
@@ -728,14 +745,22 @@ def scan_timeframe_signals(
     if len(atrs) != n:
         return [], 0
 
+    # Order book & liquidity context (applied to recent live/active setups)
+    of = order_flow or {}
+    of_avail = bool(of.get("available"))
+    of_bias = of.get("liquidity_bias", "NEUTRAL")
+    of_score = float(of.get("order_flow_score", 0.0))
+    ask_walls = of.get("ask_walls") or []
+    bid_walls = of.get("bid_walls") or []
+
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     today_ymd = (now_utc.year, now_utc.month, now_utc.day)
     closed_end = n - 1  # Strictly closed bars so signals NEVER repaint!
 
     signals_found: List[Dict[str, Any]] = []
-    today_primary_count = 0
+    today_count = 0
     cooldown_until = 20
-    scan_start = max(20, closed_end - 75)
+    scan_start = max(20, closed_end - 80)
     i = scan_start
 
     while i < closed_end:
@@ -916,22 +941,42 @@ def scan_timeframe_signals(
                 if (c["close"] - prev_lo) >= atr_i * 1.4 or c["close"] < prev_lo:
                     sc += 8
 
+            # 7. Order Book + Liquidity & Order Flow Map Adjustment (for live/recent bars within 10 bars)
+            if of_avail and (closed_end - i) <= 10:
+                want_dir = "BULLISH" if cand_side == "BUY" else "BEARISH"
+                if of_bias == want_dir:
+                    boost = 8 if abs(of_score) >= 25 else 5
+                    sc = min(100, sc + boost)
+                    reasons_hit.append(f"Order Book & Flow {want_dir} ({of_score:+.0f})")
+                elif of_bias != "NEUTRAL" and of_bias != want_dir:
+                    sc = max(0, sc - 5)
+                # Liquidity wall protection: penalize if a massive opposing wall sits right in front of entry
+                if cand_side == "BUY" and ask_walls:
+                    near_ask = ask_walls[0]["price"]
+                    if c["close"] < near_ask and (near_ask - c["close"]) <= atr_i * 0.45:
+                        sc = max(0, sc - 4)
+                elif cand_side == "SELL" and bid_walls:
+                    near_bid = bid_walls[0]["price"]
+                    if c["close"] > near_bid and (c["close"] - near_bid) <= atr_i * 0.45:
+                        sc = max(0, sc - 4)
+
             if sc > best_score:
                 best_score = sc
                 best_side = cand_side
-                best_reason = " + ".join(reasons_hit[:3]) if reasons_hit else "Trendline + RSI Confluence"
+                best_reason = " + ".join(reasons_hit[:3]) if reasons_hit else "Trendline + RSI + Order Flow"
 
-        # Tier Gate: Primary >= 85%, Alternate 75-84%, <75% rejected!
+        # Tier Gate: Primary > 84% (>=85%, priority >=90%), Alternate 75-84%, <75% rejected! NO DAILY LIMIT!
         if best_score < 75 or not best_side:
             i += 1
             continue
 
         tier = "PRIMARY" if best_score >= 85 else "ALTERNATE"
-        dt_i = datetime.datetime.fromtimestamp(c["time"], datetime.timezone.utc)
-        is_today = (dt_i.year, dt_i.month, dt_i.day) == today_ymd
-        if tier == "PRIMARY" and is_today and today_primary_count >= 7:
-            i += 1
-            continue
+        # Signal GIVEN time = exact candle close timestamp when bot issues the signal (NOT open time!)
+        given_ts = int(c["time"]) + tf_sec
+        if given_ts > int(now_utc.timestamp()):
+            given_ts = int(now_utc.timestamp())
+        dt_given = datetime.datetime.fromtimestamp(given_ts, datetime.timezone.utc)
+        is_today = (dt_given.year, dt_given.month, dt_given.day) == today_ymd
 
         side = best_side
         entry_mid = _r(c["close"], current_price)
@@ -952,24 +997,67 @@ def scan_timeframe_signals(
             tp3 = _r(entry_mid - risk * 3.5, current_price)
             tp4 = _r(entry_mid - risk * 4.6, current_price)
 
-        prog = {"tp1Hit": False, "tp2Hit": False, "tp3Hit": False, "tp4Hit": False, "slHit": False, "status": "ACTIVE"}
+        # Replay subsequent candles AFTER signal is given to track exact Entry Hit + TP1..TP4 Hit + SL FAIL timestamps!
+        prog = {
+            "entryHit": False,
+            "tp1Hit": False,
+            "tp2Hit": False,
+            "tp3Hit": False,
+            "tp4Hit": False,
+            "slHit": False,
+            "failed": False,
+            "status": "ACTIVE",
+        }
+        lifecycle = {
+            "given_ts": given_ts,
+            "entry_hit_ts": None,
+            "tp1_hit_ts": None,
+            "tp2_hit_ts": None,
+            "tp3_hit_ts": None,
+            "tp4_hit_ts": None,
+            "sl_hit_ts": None,
+        }
+        ez_lo, ez_hi = min(entry_zone), max(entry_zone)
         done_idx = closed_end
+
         for j in range(i + 1, n):
-            hi, lo = candles[j]["high"], candles[j]["low"]
+            cj = candles[j]
+            hi, lo = cj["high"], cj["low"]
+            bar_ts = int(cj["time"])
+
+            # 1. Check when Entry Point hits AFTER the signal was given
+            if not prog["entryHit"]:
+                if lo <= ez_hi and hi >= ez_lo:
+                    prog["entryHit"] = True
+                    lifecycle["entry_hit_ts"] = bar_ts
+                elif (side == "BUY" and cj["open"] <= ez_hi) or (side == "SELL" and cj["open"] >= ez_lo):
+                    prog["entryHit"] = True
+                    lifecycle["entry_hit_ts"] = bar_ts
+                else:
+                    # If price ran straight to SL before entry zone was even touched, cancel/skip entry
+                    continue
+
+            # 2. Track exact TP1 / TP2 / TP3 / TP4 hit times or SL FAIL time!
             if side == "BUY":
                 if not prog["tp1Hit"] and lo <= sl:
                     prog["slHit"] = True
-                    prog["status"] = "STOPPED"
+                    prog["failed"] = True
+                    prog["status"] = "FAILED"
+                    lifecycle["sl_hit_ts"] = bar_ts
                     done_idx = j
                     break
-                if hi >= tp1:
+                if not prog["tp1Hit"] and hi >= tp1:
                     prog["tp1Hit"] = True
-                if hi >= tp2:
+                    lifecycle["tp1_hit_ts"] = bar_ts
+                if not prog["tp2Hit"] and hi >= tp2:
                     prog["tp2Hit"] = True
-                if hi >= tp3:
+                    lifecycle["tp2_hit_ts"] = bar_ts
+                if not prog["tp3Hit"] and hi >= tp3:
                     prog["tp3Hit"] = True
-                if hi >= tp4:
+                    lifecycle["tp3_hit_ts"] = bar_ts
+                if not prog["tp4Hit"] and hi >= tp4:
                     prog["tp4Hit"] = True
+                    lifecycle["tp4_hit_ts"] = bar_ts
                     prog["status"] = "COMPLETED"
                     done_idx = j
                     break
@@ -980,17 +1068,23 @@ def scan_timeframe_signals(
             else:
                 if not prog["tp1Hit"] and hi >= sl:
                     prog["slHit"] = True
-                    prog["status"] = "STOPPED"
+                    prog["failed"] = True
+                    prog["status"] = "FAILED"
+                    lifecycle["sl_hit_ts"] = bar_ts
                     done_idx = j
                     break
-                if lo <= tp1:
+                if not prog["tp1Hit"] and lo <= tp1:
                     prog["tp1Hit"] = True
-                if lo <= tp2:
+                    lifecycle["tp1_hit_ts"] = bar_ts
+                if not prog["tp2Hit"] and lo <= tp2:
                     prog["tp2Hit"] = True
-                if lo <= tp3:
+                    lifecycle["tp2_hit_ts"] = bar_ts
+                if not prog["tp3Hit"] and lo <= tp3:
                     prog["tp3Hit"] = True
-                if lo <= tp4:
+                    lifecycle["tp3_hit_ts"] = bar_ts
+                if not prog["tp4Hit"] and lo <= tp4:
                     prog["tp4Hit"] = True
+                    lifecycle["tp4_hit_ts"] = bar_ts
                     prog["status"] = "COMPLETED"
                     done_idx = j
                     break
@@ -999,47 +1093,52 @@ def scan_timeframe_signals(
                     done_idx = j
                     break
 
-        if tier == "PRIMARY" and is_today:
-            today_primary_count += 1
+        if is_today:
+            today_count += 1
 
         tp_hits_count = int(prog["tp1Hit"]) + int(prog["tp2Hit"]) + int(prog["tp3Hit"]) + int(prog["tp4Hit"])
         tp_ticks = "✓" * tp_hits_count
-        # "Almost 3 TPs": either >= 3 TPs already hit, OR 2 TPs hit and live price is within 0.45% of TP3
         dist_to_tp3_pct = (abs(tp3 - current_price) / max(current_price, 1e-6)) * 100.0
         approaching_tp3 = (current_price < tp3) if side == "BUY" else (current_price > tp3)
         almost_3_tps = (tp_hits_count >= 3) or (
             prog["tp2Hit"] and not prog["slHit"] and prog["status"] == "ACTIVE" and approaching_tp3 and dist_to_tp3_pct <= 0.45
         )
 
-        sig_id = f"{symbol}-{timeframe.upper()}-{dt_i.strftime('%m%d-%H%M')}"
-        tier_label = f"PRIMARY ({best_score}% >= 85%)" if tier == "PRIMARY" else f"ALTERNATE ({best_score}% · 75–84%)"
+        sig_id = f"{symbol}-{timeframe.upper()}-{dt_given.strftime('%m%d-%H%M')}"
         signals_found.append({
             "has_active_signal": True,
             "tier": tier,
             "timeframe": timeframe,
             "status": prog["status"],
+            "failed": prog["failed"],
             "signal_id": sig_id,
-            "date_iso": dt_i.strftime("%Y-%m-%d"),
-            "date_short": dt_i.strftime("%b %d"),
-            "locked_at_utc": dt_i.strftime("%b %d · %H:%M UTC"),
-            "locked_timestamp": c["time"],
+            "date_iso": dt_given.strftime("%Y-%m-%d"),
+            "date_short": dt_given.strftime("%b %d"),
+            "given_ts": given_ts,
+            "locked_at_utc": dt_given.strftime("%b %d · %H:%M UTC"),
+            "locked_timestamp": given_ts,
             "locked_price": entry_mid,
             "setup_score": best_score,
+            "backtest_ratio": 0.0,
+            "backtest_trades": 0,
+            "backtest_promoted": False,
+            "priority_label": "PRIORITY ≥90%" if best_score >= 90 else ("PRIMARY >84%" if best_score >= 85 else "ALT 75–84%"),
             "min_required_score": 85 if tier == "PRIMARY" else 75,
             "rsi_at_entry": round(r_i, 1),
             "reason_summary": best_reason,
             "progress": prog,
+            "lifecycle": lifecycle,
             "tp_hits_count": tp_hits_count,
             "tp_ticks": tp_ticks,
             "almost_3_tps": almost_3_tps,
             "bars_ago": closed_end - i,
             "plan": {
-                "title": f"{tier_label} · {timeframe.upper()} {side} (R:R 3.5:1)",
+                "title": f"{'PRIORITY ≥90%' if best_score >= 90 else ('PRIMARY' if tier == 'PRIMARY' else 'ALTERNATE')} ({best_score}%) · {timeframe.upper()} {side} (R:R 3.5:1)",
                 "side": side,
                 "tier": tier,
                 "timeframe": timeframe,
                 "setup_score": best_score,
-                "strategy": "AUREUS Trendline + RSI Sniper (Shared Global Signal)",
+                "strategy": "AUREUS Trendline + RSI + Order Flow Sniper",
                 "market_fit": f"{best_reason} · Strict R:R > 3:1 · Move SL to BE at TP1",
                 "entry_zone": entry_zone,
                 "entry_mid": entry_mid,
@@ -1054,13 +1153,34 @@ def scan_timeframe_signals(
                 "rr_tp4": 4.6,
                 "main_rr": 3.5,
                 "invalidation": f"{timeframe.upper()} candle close {'below' if side == 'BUY' else 'above'} {sl} invalidates this setup.",
-                "trigger": f"{best_reason} confirmed at {dt_i.strftime('%H:%M UTC')} (RSI {r_i:.1f}). Book 35% at TP1 & move SL to Breakeven.",
+                "trigger": f"{best_reason} (RSI {r_i:.1f}). Book 35% at TP1 & move SL to Breakeven.",
             },
         })
         cooldown_until = min(done_idx + 2, i + 4) if prog["status"] != "ACTIVE" else (i + 5)
         i = cooldown_until
 
-    return signals_found, today_primary_count
+    # Compute real historical Backtest Win Ratio on this timeframe (resolved wins / resolved total)
+    resolved = [s for s in signals_found if s["progress"]["tp1Hit"] or s["progress"]["slHit"]]
+    wins = [s for s in resolved if s["progress"]["tp1Hit"]]
+    if len(resolved) >= 2:
+        tf_bt_ratio = round((len(wins) / len(resolved)) * 100.0, 1)
+    else:
+        # Fallback to GG-Pro validator backtest on the same timeframe candles
+        val_tf = run_validator_backtest(candles, st_data, e21_arr, rsi_arr, is_intraday=is_intraday)
+        tf_bt_ratio = float(val_tf.get("tp1_hit_rate_pct", 0.0))
+
+    # Req #6: If a backtested trade has ratio > 85%, KEEP IT IN PRIMARY & prioritize it!
+    for s in signals_found:
+        s["backtest_ratio"] = tf_bt_ratio
+        s["backtest_trades"] = len(resolved)
+        if tf_bt_ratio > 85.0 and s["setup_score"] >= 75:
+            s["backtest_promoted"] = True
+            s["tier"] = "PRIMARY"
+            s["plan"]["tier"] = "PRIMARY"
+            s["priority_label"] = f"BT {tf_bt_ratio:.0f}% >85% PRIMARY"
+            s["plan"]["title"] = f"BT {tf_bt_ratio:.0f}% PRIMARY ({s['setup_score']}%) · {timeframe.upper()} {s['plan']['side']} (R:R 3.5:1)"
+
+    return signals_found, today_count
 
 
 def compute_deterministic_shared_signal(
@@ -1074,12 +1194,13 @@ def compute_deterministic_shared_signal(
     pattern_info: Optional[Dict[str, Any]] = None,
     mtf_candles: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     mtf_trends: Optional[Dict[str, Any]] = None,
-) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+    order_flow: Optional[Dict[str, Any]] = None,
+):
     """
-    Deterministic Global Shared Signal Bundle (Trendline + RSI driven):
-    - Primary Signal:   setup_score >= 85%
-    - Alternate Plan:   75% <= setup_score <= 84%
-    - All Signals List: Multiple qualifying signals (>= 75%) across active TF & MTF so user can choose ANY one!
+    Deterministic Global Shared Signal Bundle (Trendline + RSI + Order Book/Liquidity Flow):
+    - UNLIMITED daily signals (no 7/day cap!)
+    - Priority: Backtest Ratio > 85% (promoted to PRIMARY & top priority) -> >= 90% Elite -> > 84% Primary -> 75-84% Alternate
+    - Full Lifecycle History including FAILED (SL Hit) signals + exact Entry / TP1..TP4 / SL hit timestamps!
     """
     live_gate_score = int((sniper_gate or {}).get("confluence_score", 0))
     missing_checks = [c["label"] for c in (sniper_gate or {}).get("checks", []) if not c.get("passed")]
@@ -1088,7 +1209,7 @@ def compute_deterministic_shared_signal(
     pat_neck = (pattern_info or {}).get("neckline")
 
     # 1. Scan Active Timeframe
-    tf_sigs, today_primary_cnt = scan_timeframe_signals(
+    tf_sigs, today_cnt = scan_timeframe_signals(
         symbol=symbol,
         timeframe=timeframe,
         candles=candles,
@@ -1096,29 +1217,30 @@ def compute_deterministic_shared_signal(
         htf_bias=htf_bias,
         htf_rsi=htf_rsi,
         pattern_dir=pat_dir,
+        order_flow=order_flow,
     )
 
-    # Filter active or recently completed winning signals on active TF
-    usable_tf = [
-        s for s in tf_sigs
-        if s["progress"]["status"] == "ACTIVE" or (s["progress"]["status"] == "COMPLETED" and s.get("bars_ago", 99) <= 20)
-    ]
-
-    prim_tf = [s for s in usable_tf if s["tier"] == "PRIMARY"]
-    alt_tf = [s for s in usable_tf if s["tier"] == "ALTERNATE"]
-
-    # 2. Scan Multi-Timeframes (5m, 15m, 30m, 1h, 4h, 1d) for Active, Hit-TP & Date-Wise signals!
+    # 2. Scan Multi-Timeframes (5m, 15m, 30m, 1h, 4h, 1d) for Active, Hit-TP, FAILED (SL Hit), & Date-Wise History!
     trend_lookup = {item["tf"]: item for item in (mtf_trends or {}).get("items", [])}
-    all_signals_map: Dict[str, Dict[str, Any]] = {}
+    active_signals_map: Dict[str, Dict[str, Any]] = {}
     hit_tp_map: Dict[str, Dict[str, Any]] = {}
+    failed_map: Dict[str, Dict[str, Any]] = {}
     date_pool_map: Dict[str, Dict[str, Any]] = {}
 
-    for s in (prim_tf[-2:] + alt_tf[-2:]):
-        all_signals_map[s["signal_id"]] = s
-    for s in tf_sigs:
-        date_pool_map[s["signal_id"]] = s
-        if s.get("tp_hits_count", 0) >= 1:
-            hit_tp_map[s["signal_id"]] = s
+    def _ingest_sigs(sigs_list: List[Dict[str, Any]], max_per_tier: int = 2):
+        act = [s for s in sigs_list if s["progress"]["status"] == "ACTIVE"]
+        act_p = [s for s in act if s["tier"] == "PRIMARY"]
+        act_a = [s for s in act if s["tier"] == "ALTERNATE"]
+        for pick in (act_p[-max_per_tier:] + act_a[-max_per_tier:]):
+            active_signals_map[pick["signal_id"]] = pick
+        for s in sigs_list:
+            date_pool_map[s["signal_id"]] = s
+            if s.get("tp_hits_count", 0) >= 1:
+                hit_tp_map[s["signal_id"]] = s
+            if s.get("failed") or s["progress"]["status"] == "FAILED":
+                failed_map[s["signal_id"]] = s
+
+    _ingest_sigs(tf_sigs, max_per_tier=3)
 
     scan_tfs = ["5m", "15m", "30m", "1h", "4h", "1d"]
     if mtf_candles:
@@ -1138,19 +1260,41 @@ def compute_deterministic_shared_signal(
                 htf_bias=htf_item.get("trend", "NEUTRAL"),
                 htf_rsi=htf_item.get("rsi14"),
                 pattern_dir=htf_item.get("trend", "NEUTRAL"),
+                order_flow=order_flow,
             )
-            m_active = [s for s in m_sigs if s["progress"]["status"] == "ACTIVE"]
-            m_prim = [s for s in m_active if s["tier"] == "PRIMARY"]
-            m_alt = [s for s in m_active if s["tier"] == "ALTERNATE"]
-            for pick in (m_prim[-1:] + m_alt[-1:]):
-                all_signals_map[pick["signal_id"]] = pick
-            # Collect TP-hit winners & date-wise archive across timeframes
-            for hs in m_sigs:
-                date_pool_map[hs["signal_id"]] = hs
-                if hs.get("tp_hits_count", 0) >= 1:
-                    hit_tp_map[hs["signal_id"]] = hs
+            _ingest_sigs(m_sigs, max_per_tier=2)
 
-    # Group ALL qualifying signals date-wise (newest date tab first, up to 10 distinct dates)
+    def _priority_sort_key(s: Dict[str, Any]):
+        # Priority: Active first -> Backtest > 85% TOP PRIORITY -> >= 90% -> > 84% -> 75-84% -> Highest BT -> Highest Score -> Newest
+        st = s["progress"]["status"]
+        st_rank = 0 if st == "ACTIVE" else (1 if st == "COMPLETED" else (2 if st == "BE_CLOSED" else 3))
+        bt_top = 0 if s.get("backtest_ratio", 0.0) > 85.0 else 1
+        sc = s.get("setup_score", 0)
+        sc_tier = 0 if sc >= 90 else (1 if sc >= 85 else 2)
+        return (
+            st_rank,
+            bt_top,
+            0 if s["tier"] == "PRIMARY" else 1,
+            sc_tier,
+            -s.get("backtest_ratio", 0.0),
+            -sc,
+            -s.get("given_ts", 0),
+        )
+
+    all_signals = sorted(active_signals_map.values(), key=_priority_sort_key)[:18]
+
+    # Full transparent Signal History (Wins + Active + FAILED SL-Hit signals sorted newest first!)
+    signal_history = sorted(
+        date_pool_map.values(),
+        key=lambda s: (-s.get("given_ts", 0), -s.get("setup_score", 0)),
+    )[:36]
+
+    failed_signals = sorted(
+        failed_map.values(),
+        key=lambda s: (-s.get("given_ts", 0), -s.get("setup_score", 0)),
+    )[:16]
+
+    # Group ALL qualifying signals (including Wins AND Failed SL-hit signals!) date-wise
     now_utc_d = datetime.datetime.now(datetime.timezone.utc).date()
     yest_utc_d = now_utc_d - datetime.timedelta(days=1)
     grouped_dates: Dict[str, List[Dict[str, Any]]] = {}
@@ -1159,16 +1303,11 @@ def compute_deterministic_shared_signal(
         grouped_dates.setdefault(d_iso, []).append(s)
 
     signals_by_date: List[Dict[str, Any]] = []
-    for d_iso in sorted(grouped_dates.keys(), reverse=True)[:10]:
+    for d_iso in sorted(grouped_dates.keys(), reverse=True)[:12]:
         d_sigs = sorted(
             grouped_dates[d_iso],
-            key=lambda s: (
-                -s.get("tp_hits_count", 0),
-                0 if s["tier"] == "PRIMARY" else 1,
-                -s["setup_score"],
-                -s["locked_timestamp"],
-            ),
-        )[:12]
+            key=lambda s: (-s.get("given_ts", 0), -s.get("tp_hits_count", 0), -s.get("setup_score", 0)),
+        )[:20]
         short_lbl = d_sigs[0].get("date_short") or d_iso
         if d_iso == now_utc_d.strftime("%Y-%m-%d"):
             d_label = f"Today ({short_lbl})"
@@ -1182,44 +1321,33 @@ def compute_deterministic_shared_signal(
             "count": len(d_sigs),
             "hit_count": sum(1 for x in d_sigs if x.get("tp_hits_count", 0) >= 1),
             "top3_count": sum(1 for x in d_sigs if x.get("tp_hits_count", 0) >= 3),
+            "failed_count": sum(1 for x in d_sigs if x.get("failed") or x["progress"]["status"] == "FAILED"),
             "signals": d_sigs,
         })
 
-    # Sort All Signals: Active first -> Primary (>=85%) first -> Highest Score -> Active TF first -> Most Recent
-    all_signals = sorted(
-        all_signals_map.values(),
-        key=lambda s: (
-            0 if s["progress"]["status"] == "ACTIVE" else 1,
-            0 if s["tier"] == "PRIMARY" else 1,
-            -s["setup_score"],
-            0 if s["timeframe"] == timeframe else 1,
-            -s["locked_timestamp"],
-        ),
-    )[:12]
-
-    # Sort ALL TP-Hit signals by most TPs hit first (4/4 -> 3/4 -> 2/4 -> 1/4), then highest accuracy, then newest
+    # Sort ALL TP-Hit signals by most TPs hit first (4/4 -> 3/4 -> 2/4 -> 1/4)
     hit_tp_signals = sorted(
         hit_tp_map.values(),
         key=lambda s: (
             -s.get("tp_hits_count", 0),
             0 if s.get("almost_3_tps") else 1,
+            -s.get("backtest_ratio", 0.0),
             -s["setup_score"],
-            -s["locked_timestamp"],
+            -s.get("given_ts", 0),
         ),
-    )[:16]
+    )[:20]
 
-    # Dedicated list for signals with 3+ hit TPs (4/4 & 3/4) or Almost 3 hit TPs!
     top_hit_tp_signals = [
         s for s in hit_tp_signals
         if s.get("tp_hits_count", 0) >= 3 or s.get("almost_3_tps")
     ]
 
-    # Pick the #1 HIGHEST-ACCURACY Primary (>=85%) signal across ALL qualifying signals!
+    # Pick #1 Primary (Backtest >85% TOP PRIORITY -> >=90% -> >84%)
     prim_all = [s for s in all_signals if s["tier"] == "PRIMARY"]
     if prim_all:
         primary_sig = dict(prim_all[0])
-        primary_sig["daily_count"] = min(7, max(today_primary_cnt, len([s for s in prim_all if s["progress"]["status"] == "ACTIVE"])))
-        primary_sig["max_daily"] = 7
+        primary_sig["daily_count"] = today_cnt
+        primary_sig["unlimited_signals"] = True
         primary_sig["shared_for_all_users"] = True
         primary_sig["watching_pattern"] = pat_name
         primary_sig["watching_direction"] = pat_dir
@@ -1232,33 +1360,36 @@ def compute_deterministic_shared_signal(
             "timeframe": timeframe,
             "status": "NO_PRIMARY_BELOW_85",
             "signal_id": f"{symbol}-{timeframe.upper()}-STANDBY",
-            "locked_at_utc": f"STANDBY · {live_gate_score}% < 85% PRIMARY GATE",
+            "given_ts": int(datetime.datetime.now(datetime.timezone.utc).timestamp()),
+            "locked_at_utc": f"STANDBY · {live_gate_score}% (Priority ≥90% / Primary >84%)",
             "locked_timestamp": candles[-2]["time"] if len(candles) >= 2 else 0,
             "locked_price": None,
             "setup_score": live_gate_score,
+            "backtest_ratio": 0.0,
             "min_required_score": 85,
             "watching_pattern": pat_name,
             "watching_direction": pat_dir,
             "watching_neckline": pat_neck,
             "missing_checks": missing_checks,
             "plan": None,
-            "progress": {"tp1Hit": False, "tp2Hit": False, "tp3Hit": False, "tp4Hit": False, "slHit": False, "status": "STANDBY"},
-            "daily_count": min(7, today_primary_cnt),
-            "max_daily": 7,
+            "progress": {"entryHit": False, "tp1Hit": False, "tp2Hit": False, "tp3Hit": False, "tp4Hit": False, "slHit": False, "failed": False, "status": "STANDBY"},
+            "lifecycle": {},
+            "daily_count": today_cnt,
+            "unlimited_signals": True,
             "shared_for_all_users": True,
         }
 
-    # Pick the #1 HIGHEST-ACCURACY Alternate (75%-84%) signal across ALL qualifying signals!
+    # Pick #1 Alternate (75%–84% band)
     alt_all = [s for s in all_signals if s["tier"] == "ALTERNATE"]
     if alt_all:
         alternate_sig = dict(alt_all[0])
-        alternate_sig["daily_count"] = primary_sig["daily_count"]
-        alternate_sig["max_daily"] = 7
+        alternate_sig["daily_count"] = today_cnt
+        alternate_sig["unlimited_signals"] = True
         alternate_sig["shared_for_all_users"] = True
     else:
         alternate_sig = None
 
-    return primary_sig, alternate_sig, all_signals, hit_tp_signals, top_hit_tp_signals, signals_by_date
+    return primary_sig, alternate_sig, all_signals, hit_tp_signals, top_hit_tp_signals, signals_by_date, signal_history, failed_signals
 
 
 def bollinger_calc(closes: List[float], period: int = 20, mult: float = 2.0) -> Dict[str, Optional[float]]:
@@ -1631,6 +1762,7 @@ def analyze_market(
     mode: str = "swing",
     anchor_1h_candles: Optional[List[Dict[str, Any]]] = None,
     mtf_candles: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    order_flow: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     if not candles:
         return {"error": f"No candle data available for {symbol} on {exchange} ({market})."}
@@ -2208,8 +2340,17 @@ def analyze_market(
         elif current_price < ema20_d and ema20_d < ema50_d:
             htf_bias = "BEARISH"
 
-    # Compute Deterministic Global Signals: Primary (>=85%), Alternate (75-84%), All Signals, Hit-TPs & Date-Wise Archive!
-    shared_signal, alternate_signal, all_signals, hit_tp_signals, top_hit_tp_signals, signals_by_date = compute_deterministic_shared_signal(
+    # Compute Deterministic Global Signals: Unlimited, Priority >=90% / >84% / Backtest >85%, Order Flow + Lifecycle + SL Fails!
+    (
+        shared_signal,
+        alternate_signal,
+        all_signals,
+        hit_tp_signals,
+        top_hit_tp_signals,
+        signals_by_date,
+        signal_history,
+        failed_signals,
+    ) = compute_deterministic_shared_signal(
         symbol=symbol.upper(),
         timeframe=timeframe,
         candles=candles,
@@ -2220,6 +2361,7 @@ def analyze_market(
         pattern_info=pattern_data.get("pattern", {}),
         mtf_candles=effective_mtf,
         mtf_trends=mtf_trends,
+        order_flow=order_flow,
     )
     official_plan = shared_signal["plan"]
     alternate_plan = alternate_signal["plan"] if alternate_signal else None
@@ -2314,6 +2456,10 @@ def analyze_market(
         "hit_tp_signals": hit_tp_signals,
         "top_hit_tp_signals": top_hit_tp_signals,
         "signals_by_date": signals_by_date,
+        "signal_history": signal_history,
+        "failed_signals": failed_signals,
+        "order_flow": order_flow or {"available": False},
+        "unlimited_signals": True,
         "mtf_trends": mtf_trends,
         "trendline_context": trendline_ctx,
         "patterns": pattern_data,
