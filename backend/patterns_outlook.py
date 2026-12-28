@@ -12,6 +12,7 @@ from backend.sniper_engine import (
     _best_outer_trendline,
     _calc_local_atr,
 )
+from backend.institutional_study import enrich_pattern_with_bulkowski
 
 
 def _dec(p: float) -> int:
@@ -577,8 +578,20 @@ def detect_chart_patterns_and_structure(
 
     final_markers = [dedup[k] for k in sorted(dedup.keys())][-14:]
 
+    # Enrich winning chart pattern with Thomas N. Bulkowski (2nd Ed., 38,500 samples) statistics & Measure Rule
+    bulkowski_stats = enrich_pattern_with_bulkowski(pattern_info, recent, current_price)
+    if bulkowski_stats.get("matched"):
+        sub = f" [{bulkowski_stats['adam_eve_subtype']}]" if bulkowski_stats.get("adam_eve_subtype") else ""
+        pattern_info["bulkowski_grade"] = bulkowski_stats["reliability_grade"]
+        pattern_info["bulkowski_fail_rate"] = bulkowski_stats["breakeven_failure_rate"]
+        pattern_info["bulkowski_retest_rate"] = bulkowski_stats["throwback_pullback_rate"]
+        pattern_info["measure_rule_target"] = bulkowski_stats["measure_rule_target"]
+        if sub and sub not in pattern_info["name"]:
+            pattern_info["name"] = f"{pattern_info['name']}{sub}"
+
     return {
         "pattern": pattern_info,
+        "bulkowski": bulkowski_stats,
         "markers": final_markers,
         "shapes": shapes,
         "projected_path": projected_path,

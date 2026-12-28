@@ -25,6 +25,9 @@ from backend.footprint_adaptive import (
     diagnose_sl_failure,
     compute_sl_adaptation_profile,
 )
+from backend.institutional_study import (
+    compute_luxalgo_vela_confluence,
+)
 
 
 def _decimals_for_price(price: float) -> int:
@@ -724,6 +727,8 @@ def scan_timeframe_signals(
     pattern_dir: str = "NEUTRAL",
     order_flow: Optional[Dict[str, Any]] = None,
     footprint: Optional[Dict[str, Any]] = None,
+    bulkowski: Optional[Dict[str, Any]] = None,
+    vela: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], int, Dict[str, Any]]:
     """
     Deterministic Closed-Candle Signal Scanner powered by:
@@ -763,6 +768,19 @@ def scan_timeframe_signals(
     fp_abs = fp.get("absorption", "NONE")
     fp_stack = fp.get("stacked_imbalance", "NONE")
     fp_div = fp.get("delta_divergence", "NONE")
+
+    bk = bulkowski or {}
+    bk_matched = bool(bk.get("matched"))
+    bk_delta = int(bk.get("score_delta", 0))
+    bk_grade = bk.get("reliability_grade", "NEUTRAL")
+    bk_busted = bk.get("busted_alert")
+
+    vl = vela or {}
+    vl_avail = bool(vl.get("available"))
+    vl_bias = vl.get("vela_bias", "NEUTRAL")
+    vl_trail_bias = vl.get("smart_trail_bias", "NEUTRAL")
+    vl_mf = float(vl.get("money_flow", 50.0))
+    vl_overflow = vl.get("overflow_warning")
 
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     today_ymd = (now_utc.year, now_utc.month, now_utc.day)
@@ -821,10 +839,24 @@ def scan_timeframe_signals(
         best_side = None
         best_score = 0
         best_reason = ""
+        best_vela_mode = "CONFIRMATION"
+        best_nison_tag = None
+
+        # Precompute local rolling Dealing Range (LuxAlgo Vela Premium/Discount, no look-ahead)
+        rng_win = candles[max(0, i - 39):i + 1]
+        r_win_hi = max(b["high"] for b in rng_win)
+        r_win_lo = min(b["low"] for b in rng_win)
+        local_range_pct = ((c["close"] - r_win_lo) / max(r_win_hi - r_win_lo, 1e-6)) * 100.0
+        p2 = candles[i - 2] if i >= 2 else p1
+        p1_mid = (p1["open"] + p1["close"]) / 2.0
+        p1_body = abs(p1["close"] - p1["open"])
+        c_upper = max(0.0, c["high"] - max(c["open"], c["close"]))
+        c_lower = max(0.0, min(c["open"], c["close"]) - c["low"])
 
         for cand_side in ("BUY", "SELL"):
             sc = 0
             reasons_hit: List[str] = []
+            nison_hit: Optional[str] = None
 
             if cand_side == "BUY":
                 # 1. TRENDLINE Direction + Touch / Breakout Retest (28 pts)
@@ -859,15 +891,29 @@ def scan_timeframe_signals(
                 elif htf_rsi >= 42:
                     sc += 4
 
-                # 3. Candlestick Confirmation (18 pts)
+                # 3. Steve Nison (2nd Ed.) Candlestick Confirmation (18 pts + Vol bonus)
                 engulf_bull = (p1["close"] < p1["open"]) and is_bull and c["close"] >= p1["open"] and c["open"] <= p1["close"]
-                pin_bull = is_bull and (min(c["open"], c["close"]) - c["low"]) >= c_body * 1.5 and (c["high"] - c["close"]) <= c_rng * 0.32
-                maru_bull = is_bull and body_ratio >= 0.65 and c_body >= atr_i * 0.55
-                if engulf_bull or pin_bull or maru_bull:
+                piercing_bull = (p1["close"] < p1["open"]) and (p1_body >= atr_i * 0.55) and is_bull and c["open"] <= p1["close"] * 1.0015 and c["close"] > p1_mid
+                hammer_bull = is_bull and c_lower >= c_body * 2.0 and c_upper <= max(c_body * 0.45, c_rng * 0.14)
+                belthold_bull = is_bull and body_ratio >= 0.72 and c_lower <= c_rng * 0.08 and c_body >= atr_i * 0.55
+                mstar_bull = (p2["close"] < p2["open"]) and abs(p1["close"] - p1["open"]) <= max(p1["high"] - p1["low"], 1e-6) * 0.32 and is_bull and c["close"] > (p2["open"] + p2["close"]) / 2.0
+                spring_bull = (c["low"] < prev_lo) and (c["close"] > prev_lo)
+                if spring_bull:
                     sc += 18
-                    reasons_hit.append("Bullish Engulfing/Pin Candle" if (engulf_bull or pin_bull) else "Strong Bullish Candle")
+                    nison_hit = "Nison Spring (Fakeout Sweep)"
+                    reasons_hit.append(nison_hit)
+                elif engulf_bull or mstar_bull:
+                    sc += 18
+                    nison_hit = "Nison Morning Star" if mstar_bull else "Nison Bullish Engulfing"
+                    reasons_hit.append(nison_hit)
+                elif hammer_bull or piercing_bull or belthold_bull:
+                    sc += 16
+                    nison_hit = "Nison Hammer" if hammer_bull else ("Nison Piercing (>50%)" if piercing_bull else "Nison Bullish Belt-Hold")
+                    reasons_hit.append(nison_hit)
                 elif is_bull and body_ratio >= 0.45:
                     sc += 10
+                if nison_hit and vol_ok:
+                    sc = min(100, sc + 3)
 
                 # 4. EMA21/50 + Higher-TF Trend (12 pts)
                 if c["close"] > e21 and (e50 is None or c["close"] >= e50 * 0.999):
@@ -922,15 +968,29 @@ def scan_timeframe_signals(
                 elif htf_rsi <= 58:
                     sc += 4
 
-                # 3. Candlestick Confirmation (18 pts)
+                # 3. Steve Nison (2nd Ed.) Candlestick Confirmation (18 pts + Vol bonus)
                 engulf_bear = (p1["close"] > p1["open"]) and is_bear and c["close"] <= p1["open"] and c["open"] >= p1["close"]
-                pin_bear = is_bear and (c["high"] - max(c["open"], c["close"])) >= c_body * 1.5 and (c["close"] - c["low"]) <= c_rng * 0.32
-                maru_bear = is_bear and body_ratio >= 0.65 and c_body >= atr_i * 0.55
-                if engulf_bear or pin_bear or maru_bear:
+                darkcloud_bear = (p1["close"] > p1["open"]) and (p1_body >= atr_i * 0.55) and is_bear and c["open"] >= p1["close"] * 0.9985 and c["close"] < p1_mid
+                star_bear = is_bear and c_upper >= c_body * 2.0 and c_lower <= max(c_body * 0.45, c_rng * 0.14)
+                belthold_bear = is_bear and body_ratio >= 0.72 and c_upper <= c_rng * 0.08 and c_body >= atr_i * 0.55
+                estar_bear = (p2["close"] > p2["open"]) and abs(p1["close"] - p1["open"]) <= max(p1["high"] - p1["low"], 1e-6) * 0.32 and is_bear and c["close"] < (p2["open"] + p2["close"]) / 2.0
+                upthrust_bear = (c["high"] > prev_hi) and (c["close"] < prev_hi)
+                if upthrust_bear:
                     sc += 18
-                    reasons_hit.append("Bearish Engulfing/Shooting Star" if (engulf_bear or pin_bear) else "Strong Bearish Candle")
+                    nison_hit = "Nison Upthrust (Fakeout Sweep)"
+                    reasons_hit.append(nison_hit)
+                elif engulf_bear or estar_bear:
+                    sc += 18
+                    nison_hit = "Nison Evening Star" if estar_bear else "Nison Bearish Engulfing"
+                    reasons_hit.append(nison_hit)
+                elif star_bear or darkcloud_bear or belthold_bear:
+                    sc += 16
+                    nison_hit = "Nison Shooting Star" if star_bear else ("Nison Dark-Cloud (>50%)" if darkcloud_bear else "Nison Bearish Belt-Hold")
+                    reasons_hit.append(nison_hit)
                 elif is_bear and body_ratio >= 0.45:
                     sc += 10
+                if nison_hit and vol_ok:
+                    sc = min(100, sc + 3)
 
                 # 4. EMA21/50 + Higher-TF Trend (12 pts)
                 if c["close"] < e21 and (e50 is None or c["close"] <= e50 * 1.001):
@@ -1014,10 +1074,52 @@ def scan_timeframe_signals(
                 if (cand_side == "BUY" and bar_delta_pct < 0) or (cand_side == "SELL" and bar_delta_pct > 0):
                     sc = max(0, sc - 8)
 
+            # 9. LuxAlgo Vela (Premium/Discount + Smart Trail + Money Flow) & Bulkowski Pattern Reliability Edge!
+            vela_mode_cand = "CONFIRMATION"
+            if cand_side == "BUY":
+                if local_range_pct <= 38.0:
+                    sc = min(100, sc + 4)
+                    reasons_hit.append("Vela Discount Zone")
+                elif local_range_pct >= 84.0 and r_i >= 64.0:
+                    sc = max(0, sc - 7)  # Never chase longs in extreme Premium!
+                if htf_bias == "BULLISH" and local_range_pct <= 62.0:
+                    vela_mode_cand = "CONFIRMATION+"
+                elif local_range_pct <= 32.0 and nison_hit is not None:
+                    vela_mode_cand = "CONTRARIAN+"
+            else:
+                if local_range_pct >= 62.0:
+                    sc = min(100, sc + 4)
+                    reasons_hit.append("Vela Premium Zone")
+                elif local_range_pct <= 16.0 and r_i <= 36.0:
+                    sc = max(0, sc - 7)  # Never chase shorts in extreme Discount!
+                if htf_bias == "BEARISH" and local_range_pct >= 38.0:
+                    vela_mode_cand = "CONFIRMATION+"
+                elif local_range_pct >= 68.0 and nison_hit is not None:
+                    vela_mode_cand = "CONTRARIAN+"
+
+            if (closed_end - i) <= 10:
+                if bk_matched and pattern_dir == want_dir:
+                    sc = max(0, min(100, sc + bk_delta))
+                    if bk_delta >= 5:
+                        reasons_hit.append(f"Bulkowski {bk_grade}")
+                if bk_busted:
+                    if ("LONG" in bk_busted and cand_side == "BUY") or ("SHORT" in bk_busted and cand_side == "SELL"):
+                        sc = min(100, sc + 5)
+                    else:
+                        sc = max(0, sc - 8)
+                if vl_avail:
+                    if vl_trail_bias == want_dir and vl_bias == want_dir:
+                        sc = min(100, sc + 4)
+                    if vl_overflow:
+                        if ("BULL_OVERFLOW" in vl_overflow and cand_side == "BUY") or ("BEAR_OVERFLOW" in vl_overflow and cand_side == "SELL"):
+                            sc = max(0, sc - 6)
+
             if sc > best_score:
                 best_score = sc
                 best_side = cand_side
-                best_reason = " + ".join(reasons_hit[:3]) if reasons_hit else "Footprint + Trendline + RSI"
+                best_reason = " + ".join(reasons_hit[:3]) if reasons_hit else "Nison + Bulkowski + Vela"
+                best_vela_mode = vela_mode_cand
+                best_nison_tag = nison_hit
 
         # Tier Gate: Primary > 84% (>=85%, priority >=90%), Alternate 75-84%, <75% rejected! NO DAILY LIMIT!
         if best_score < 75 or not best_side:
@@ -1199,6 +1301,9 @@ def scan_timeframe_signals(
             "adapted_by_ai": was_adapted,
             "sl_atr_mult": adapted_sl_mult,
             "adaptation_note": cur_adapt["active_adaptations"][0] if was_adapted else None,
+            "vela_mode": best_vela_mode,
+            "nison_candle": best_nison_tag,
+            "bulkowski_grade": bk_grade if bk_matched else None,
             "signal_id": sig_id,
             "date_iso": dt_given.strftime("%Y-%m-%d"),
             "date_short": dt_given.strftime("%b %d"),
@@ -1287,6 +1392,8 @@ def compute_deterministic_shared_signal(
     mtf_trends: Optional[Dict[str, Any]] = None,
     order_flow: Optional[Dict[str, Any]] = None,
     footprint: Optional[Dict[str, Any]] = None,
+    bulkowski: Optional[Dict[str, Any]] = None,
+    vela: Optional[Dict[str, Any]] = None,
 ):
     """
     Deterministic Global Shared Signal Bundle (Footprint + Trendline + RSI + Order Book + Adaptive SL Learner):
@@ -1311,6 +1418,8 @@ def compute_deterministic_shared_signal(
         pattern_dir=pat_dir,
         order_flow=order_flow,
         footprint=footprint,
+        bulkowski=bulkowski,
+        vela=vela,
     )
 
     # 2. Scan Multi-Timeframes (5m, 15m, 30m, 1h, 4h, 1d) for Active, Hit-TP, FAILED (SL Hit), & Date-Wise History!
@@ -1355,6 +1464,8 @@ def compute_deterministic_shared_signal(
                 pattern_dir=htf_item.get("trend", "NEUTRAL"),
                 order_flow=order_flow,
                 footprint=footprint,
+                bulkowski=bulkowski,
+                vela=vela,
             )
             _ingest_sigs(m_sigs, max_per_tier=2)
 
@@ -2448,7 +2559,34 @@ def analyze_market(
         current_price=current_price,
     )
 
-    # Compute Deterministic Global Signals: Unlimited, Priority >=90% / >84% / Backtest >85%, Footprint + Order Flow + Adaptive SL Learner!
+    # Compute LuxAlgo Vela Institutional Confluence (Smart Trail + Premium/Discount + EQH/EQL + Money Flow / HyperWave)
+    vela_data = compute_luxalgo_vela_confluence(
+        candles=candles,
+        current_price=current_price,
+        htf_bias=htf_bias,
+        rsi_val=rsi_val,
+        nison_info=candle_pats,
+    )
+    chart_indicators["smart_trail"] = vela_data.get("smart_trail_series", [])
+    bulkowski_data = pattern_data.get("bulkowski") or {"matched": False, "reliability_grade": "NEUTRAL"}
+
+    institutional_study = {
+        "nison": {
+            "latest": candle_pats.get("latest"),
+            "bias": candle_pats.get("bias", "NEUTRAL"),
+            "has_confirmation": candle_pats.get("has_confirmation", False),
+            "volume_confirmed": candle_pats.get("volume_confirmed", False),
+            "windows": candle_pats.get("windows", []),
+            "spring_upthrust": candle_pats.get("spring_upthrust"),
+            "stop_anchor": candle_pats.get("stop_anchor"),
+            "nison_score": candle_pats.get("nison_score", 0),
+            "summary": candle_pats.get("summary", ""),
+        },
+        "bulkowski": bulkowski_data,
+        "vela": {k: v for k, v in vela_data.items() if k != "smart_trail_series"},
+    }
+
+    # Compute Deterministic Global Signals: Unlimited, Priority >=90% / >84% / Backtest >85%, Nison + Bulkowski + Vela + Footprint + Adaptive SL!
     (
         shared_signal,
         alternate_signal,
@@ -2472,6 +2610,8 @@ def analyze_market(
         mtf_trends=mtf_trends,
         order_flow=order_flow,
         footprint=footprint_data,
+        bulkowski=bulkowski_data,
+        vela=vela_data,
     )
     official_plan = shared_signal["plan"]
     alternate_plan = alternate_signal["plan"] if alternate_signal else None
@@ -2571,6 +2711,7 @@ def analyze_market(
         "order_flow": order_flow or {"available": False},
         "footprint": footprint_data,
         "sl_adaptation": sl_adaptation,
+        "institutional_study": institutional_study,
         "unlimited_signals": True,
         "mtf_trends": mtf_trends,
         "trendline_context": trendline_ctx,

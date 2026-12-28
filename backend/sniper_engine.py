@@ -14,6 +14,7 @@ AUREUS A+ Sniper Confluence Engine:
 
 import math
 from typing import Any, Dict, List, Optional, Tuple
+from backend.institutional_study import detect_nison_candlesticks
 
 
 def _dec(p: float) -> int:
@@ -36,207 +37,15 @@ def _fmt(val: float, ref: float) -> str:
 # 1. FULL 30+ CANDLESTICK PATTERN DETECTOR
 # ============================================================================
 
-def detect_candlestick_patterns(candles: List[Dict[str, Any]], lookback: int = 8) -> Dict[str, Any]:
+def detect_candlestick_patterns(candles: List[Dict[str, Any]], lookback: int = 10) -> Dict[str, Any]:
     """
-    Scans the most recent candles for all 30+ classic & SMC candlestick patterns:
-    Single: Hammer, Inverted Hammer, Dragonfly Doji, Hanging Man, Shooting Star,
-            Gravestone Doji, Doji, Spinning Top, Bullish/Bearish Marubozu
-    Double: Bullish/Bearish Engulfing, Bullish/Bearish Harami, Piercing Pattern,
-            Dark Cloud Line, Tweezer Bottom/Top, Bullish/Bearish Kicker
-    Triple+: Morning Star, Morning Doji Star, Evening Star, Evening Doji Star,
-             Three White Soldiers, Three Black Crows, Bullish/Bearish Abandoned Baby,
-             Bullish/Bearish Three Line Strike, Three Inside Up/Down, Three Outside Up/Down
+    Delegates to Steve Nison (2nd Ed.) institutional candlestick engine:
+    40+ patterns with strict prior-trend rules, mandatory Hanging Man / Inverted Hammer
+    confirmation, >50% Piercing/Dark-Cloud penetration, volume confirmation,
+    Rising/Falling Three Methods, Belt-Hold, Counterattack, Separating Lines,
+    Rising/Falling Windows (Gaps), and Nison Springs / Upthrusts.
     """
-    n = len(candles)
-    if n < 6:
-        return {"detected": [], "latest": None, "bias": "NEUTRAL", "markers": []}
-
-    # Compute rolling average body size for context
-    avg_body = sum(abs(c["close"] - c["open"]) for c in candles[-25:]) / min(n, 25)
-    avg_range = sum(max(c["high"] - c["low"], 1e-9) for c in candles[-25:]) / min(n, 25)
-    avg_body = max(avg_body, 1e-9)
-    avg_range = max(avg_range, 1e-9)
-
-    def info(c: Dict[str, Any]) -> Dict[str, Any]:
-        o, h, l, cl = c["open"], c["high"], c["low"], c["close"]
-        rng = max(h - l, 1e-9)
-        body = abs(cl - o)
-        upper = h - max(o, cl)
-        lower = min(o, cl) - l
-        return {
-            "o": o, "h": h, "l": l, "c": cl, "t": c["time"],
-            "rng": rng, "body": body, "upper": upper, "lower": lower,
-            "bull": cl > o, "bear": cl < o,
-            "body_ratio": body / rng,
-            "is_doji": body <= rng * 0.12,
-            "is_small": body <= rng * 0.30,
-            "is_large": body >= avg_body * 1.15 and (body / rng) >= 0.55,
-            "mid": (o + cl) / 2.0,
-        }
-
-    found: List[Dict[str, Any]] = []
-    start_idx = max(4, n - lookback)
-
-    for i in range(start_idx, n):
-        c0 = info(candles[i])
-        c1 = info(candles[i - 1])
-        c2 = info(candles[i - 2])
-        c3 = info(candles[i - 3])
-
-        # Local prior 5-bar mini-trend
-        prior_move = candles[i - 1]["close"] - candles[max(0, i - 6)]["close"]
-        in_downtrend = prior_move < 0
-        in_uptrend = prior_move > 0
-
-        def add_pat(name: str, direction: str, strength: int, kind: str):
-            found.append({
-                "name": name,
-                "direction": direction,  # BULLISH | BEARISH | NEUTRAL
-                "strength": strength,    # 1..5
-                "kind": kind,
-                "time": c0["t"],
-                "price": c0["c"],
-                "bars_ago": (n - 1) - i,
-            })
-
-        # --- SINGLE CANDLE PATTERNS ---
-        if c0["is_doji"]:
-            if c0["lower"] >= c0["rng"] * 0.62 and c0["upper"] <= c0["rng"] * 0.15:
-                add_pat("Dragonfly Doji", "BULLISH", 4, "single")
-            elif c0["upper"] >= c0["rng"] * 0.62 and c0["lower"] <= c0["rng"] * 0.15:
-                add_pat("Gravestone Doji", "BEARISH", 4, "single")
-            else:
-                add_pat("Doji (Indecision)", "NEUTRAL", 2, "single")
-        elif c0["body_ratio"] >= 0.85 and c0["body"] >= avg_body * 1.25:
-            if c0["bull"]:
-                add_pat("Bullish Marubozu", "BULLISH", 5, "single")
-            else:
-                add_pat("Bearish Marubozu", "BEARISH", 5, "single")
-        elif c0["is_small"]:
-            if c0["lower"] >= c0["body"] * 2.1 and c0["upper"] <= c0["body"] * 0.6:
-                if in_downtrend:
-                    add_pat("Hammer (Bullish Pin Bar)", "BULLISH", 4, "single")
-                else:
-                    add_pat("Hanging Man", "BEARISH", 3, "single")
-            elif c0["upper"] >= c0["body"] * 2.1 and c0["lower"] <= c0["body"] * 0.6:
-                if in_uptrend:
-                    add_pat("Shooting Star (Bearish Pin Bar)", "BEARISH", 4, "single")
-                else:
-                    add_pat("Inverted Hammer", "BULLISH", 3, "single")
-            elif c0["upper"] >= c0["body"] * 0.9 and c0["lower"] >= c0["body"] * 0.9:
-                add_pat("Spinning Top", "NEUTRAL", 2, "single")
-
-        # --- DOUBLE CANDLE PATTERNS ---
-        # Bullish / Bearish Engulfing
-        if c1["bear"] and c0["bull"] and c0["c"] >= c1["o"] and c0["o"] <= c1["c"] and c0["body"] > c1["body"] * 1.05:
-            add_pat("Bullish Engulfing", "BULLISH", 5, "double")
-        if c1["bull"] and c0["bear"] and c0["c"] <= c1["o"] and c0["o"] >= c1["c"] and c0["body"] > c1["body"] * 1.05:
-            add_pat("Bearish Engulfing", "BEARISH", 5, "double")
-
-        # Bullish / Bearish Harami
-        if c1["bear"] and c1["is_large"] and c0["bull"] and c0["o"] > c1["c"] and c0["c"] < c1["o"] and c0["body"] < c1["body"] * 0.65:
-            add_pat("Bullish Harami", "BULLISH", 3, "double")
-        if c1["bull"] and c1["is_large"] and c0["bear"] and c0["o"] < c1["c"] and c0["c"] > c1["o"] and c0["body"] < c1["body"] * 0.65:
-            add_pat("Bearish Harami", "BEARISH", 3, "double")
-
-        # Piercing Pattern / Dark Cloud Cover
-        if in_downtrend and c1["bear"] and c1["is_large"] and c0["bull"] and c0["o"] <= c1["c"] * 1.001 and c0["c"] > c1["mid"] and c0["c"] < c1["o"]:
-            add_pat("Piercing Pattern", "BULLISH", 4, "double")
-        if in_uptrend and c1["bull"] and c1["is_large"] and c0["bear"] and c0["o"] >= c1["c"] * 0.999 and c0["c"] < c1["mid"] and c0["c"] > c1["o"]:
-            add_pat("Dark Cloud Cover", "BEARISH", 4, "double")
-
-        # Tweezer Bottom / Top
-        tol = avg_range * 0.14
-        if in_downtrend and c1["bear"] and c0["bull"] and abs(c1["l"] - c0["l"]) <= tol:
-            add_pat("Tweezer Bottom", "BULLISH", 4, "double")
-        if in_uptrend and c1["bull"] and c0["bear"] and abs(c1["h"] - c0["h"]) <= tol:
-            add_pat("Tweezer Top", "BEARISH", 4, "double")
-
-        # Bullish / Bearish Kicker
-        if c1["bear"] and c1["is_large"] and c0["bull"] and c0["is_large"] and c0["o"] >= c1["o"] * 0.9995:
-            add_pat("Bullish Kicker", "BULLISH", 5, "double")
-        if c1["bull"] and c1["is_large"] and c0["bear"] and c0["is_large"] and c0["o"] <= c1["o"] * 1.0005:
-            add_pat("Bearish Kicker", "BEARISH", 5, "double")
-
-        # --- TRIPLE+ CANDLE & CONFIRMATION PATTERNS ---
-        # Morning Star / Morning Doji Star / Bullish Abandoned Baby
-        if c2["bear"] and c2["is_large"] and c1["is_small"] and c0["bull"] and c0["c"] > c2["mid"]:
-            if c1["is_doji"] and c1["h"] < min(c2["l"], c0["l"]):
-                add_pat("Bullish Abandoned Baby", "BULLISH", 5, "triple")
-            elif c1["is_doji"]:
-                add_pat("Morning Doji Star", "BULLISH", 5, "triple")
-            else:
-                add_pat("Morning Star", "BULLISH", 5, "triple")
-
-        # Evening Star / Evening Doji Star / Bearish Abandoned Baby
-        if c2["bull"] and c2["is_large"] and c1["is_small"] and c0["bear"] and c0["c"] < c2["mid"]:
-            if c1["is_doji"] and c1["l"] > max(c2["h"], c0["h"]):
-                add_pat("Bearish Abandoned Baby", "BEARISH", 5, "triple")
-            elif c1["is_doji"]:
-                add_pat("Evening Doji Star", "BEARISH", 5, "triple")
-            else:
-                add_pat("Evening Star", "BEARISH", 5, "triple")
-
-        # Three White Soldiers / Three Black Crows
-        if c2["bull"] and c1["bull"] and c0["bull"] and c0["c"] > c1["c"] > c2["c"] and c0["body"] > avg_body * 0.7 and c1["body"] > avg_body * 0.7:
-            add_pat("Three White Soldiers", "BULLISH", 5, "triple")
-        if c2["bear"] and c1["bear"] and c0["bear"] and c0["c"] < c1["c"] < c2["c"] and c0["body"] > avg_body * 0.7 and c1["body"] > avg_body * 0.7:
-            add_pat("Three Black Crows", "BEARISH", 5, "triple")
-
-        # Three Line Strike (4-candle)
-        if c3["bear"] and c2["bear"] and c1["bear"] and c1["c"] < c2["c"] < c3["c"] and c0["bull"] and c0["c"] > c3["o"]:
-            add_pat("Bullish Three Line Strike", "BULLISH", 5, "quad")
-        if c3["bull"] and c2["bull"] and c1["bull"] and c1["c"] > c2["c"] > c3["c"] and c0["bear"] and c0["c"] < c3["o"]:
-            add_pat("Bearish Three Line Strike", "BEARISH", 5, "quad")
-
-        # Three Inside Up / Down (Harami + Confirmation)
-        if c2["bear"] and c2["is_large"] and c1["bull"] and c1["o"] > c2["c"] and c1["c"] < c2["o"] and c0["bull"] and c0["c"] > c2["o"]:
-            add_pat("Three Inside Up", "BULLISH", 5, "triple")
-        if c2["bull"] and c2["is_large"] and c1["bear"] and c1["o"] < c2["c"] and c1["c"] > c2["o"] and c0["bear"] and c0["c"] < c2["o"]:
-            add_pat("Three Inside Down", "BEARISH", 5, "triple")
-
-        # Three Outside Up / Down (Engulfing + Confirmation)
-        if c2["bear"] and c1["bull"] and c1["c"] > c2["o"] and c1["o"] < c2["c"] and c0["bull"] and c0["c"] > c1["c"]:
-            add_pat("Three Outside Up", "BULLISH", 5, "triple")
-        if c2["bull"] and c1["bear"] and c1["c"] < c2["o"] and c1["o"] > c2["c"] and c0["bear"] and c0["c"] < c1["c"]:
-            add_pat("Three Outside Down", "BEARISH", 5, "triple")
-
-    # Sort newest & strongest first
-    found.sort(key=lambda x: (x["bars_ago"], -x["strength"]))
-    # Deduplicate by name
-    seen = set()
-    unique: List[Dict[str, Any]] = []
-    for p in found:
-        if p["name"] not in seen:
-            seen.add(p["name"])
-            unique.append(p)
-
-    # Strongest directional confirmation within last 4 bars
-    recent_dir = [p for p in unique if p["bars_ago"] <= 4 and p["direction"] != "NEUTRAL"]
-    latest = recent_dir[0] if recent_dir else (unique[0] if unique else None)
-    bull_pts = sum(p["strength"] for p in recent_dir if p["direction"] == "BULLISH")
-    bear_pts = sum(p["strength"] for p in recent_dir if p["direction"] == "BEARISH")
-    bias = "BULLISH" if bull_pts > bear_pts else ("BEARISH" if bear_pts > bull_pts else "NEUTRAL")
-
-    # Build clean chart markers for top 2 candlestick confirmations
-    markers = []
-    for p in recent_dir[:2]:
-        markers.append({
-            "time": p["time"],
-            "position": "belowBar" if p["direction"] == "BULLISH" else "aboveBar",
-            "color": "#22c55e" if p["direction"] == "BULLISH" else "#f43f5e",
-            "shape": "arrowUp" if p["direction"] == "BULLISH" else "arrowDown",
-            "text": p["name"].split(" (")[0][:18],
-        })
-
-    return {
-        "detected": unique[:6],
-        "latest": latest,
-        "bias": bias,
-        "has_confirmation": bool(recent_dir),
-        "is_indecision_only": (not recent_dir) and bool(unique),
-        "markers": markers,
-    }
+    return detect_nison_candlesticks(candles, lookback=lookback)
 
 
 # ============================================================================
@@ -694,6 +503,60 @@ def collect_extended_chart_and_harmonic_candidates(
                       "points": [{"time": l_left["time"], "value": _r(l_right["price"], current_price)}, {"time": recent[-1]["time"], "value": _r(l_right["price"], current_price)}]}],
                     l_right["idx"],
                 )
+
+    # --- F. BULKOWSKI TOP-RANKED: PIPE BOTTOMS / TOPS (5% fail, +45% avg rise) & THREE RISING VALLEYS / FALLING PEAKS ---
+    if n >= 12:
+        # Pipe Bottom: Two adjacent tall downward spikes with >=65% overlapping range at a local low + close near highs
+        for idx in range(max(6, n - 8), n - 1):
+            b1, b2 = recent[idx - 1], recent[idx]
+            r1 = max(b1["high"] - b1["low"], 1e-9)
+            r2 = max(b2["high"] - b2["low"], 1e-9)
+            prior_lo = min(c["low"] for c in recent[max(0, idx - 12):idx - 1])
+            overlap = min(b1["high"], b2["high"]) - max(b1["low"], b2["low"])
+            if r1 >= atr_val * 1.45 and r2 >= atr_val * 1.45 and overlap >= min(r1, r2) * 0.65:
+                if min(b1["low"], b2["low"]) <= prior_lo * 1.001 and b2["close"] > b2["open"] and recent[-1]["close"] > max(b1["high"], b2["high"]):
+                    add_cand(
+                        "Pipe Bottom (Bulkowski A+ Reversal)", "BULLISH", 86, max(b1["high"], b2["high"]),
+                        f"Bulkowski Pipe Bottom (5% failure, +45% avg rise): Dual tall downward spikes near {_fmt(min(b1['low'], b2['low']), current_price)} confirmed by close above {_fmt(max(b1['high'], b2['high']), current_price)}.",
+                        [{"name": "Pipe Bottom Support", "color": "#10b981", "style": "solid", "width": 2,
+                          "points": [{"time": b1["time"], "value": _r(min(b1["low"], b2["low"]), current_price)}, {"time": recent[-1]["time"], "value": _r(min(b1["low"], b2["low"]), current_price)}]}],
+                        idx, priority_bonus=6.0,
+                    )
+                    break
+                prior_hi = max(c["high"] for c in recent[max(0, idx - 12):idx - 1])
+                if max(b1["high"], b2["high"]) >= prior_hi * 0.999 and b2["close"] < b2["open"] and recent[-1]["close"] < min(b1["low"], b2["low"]):
+                    add_cand(
+                        "Pipe Top (Bulkowski Reversal)", "BEARISH", 84, min(b1["low"], b2["low"]),
+                        f"Bulkowski Pipe Top (11% failure): Dual tall upward spikes near {_fmt(max(b1['high'], b2['high']), current_price)} confirmed by breakdown below {_fmt(min(b1['low'], b2['low']), current_price)}.",
+                        [{"name": "Pipe Top Resistance", "color": "#ef4444", "style": "solid", "width": 2,
+                          "points": [{"time": b1["time"], "value": _r(max(b1["high"], b2["high"]), current_price)}, {"time": recent[-1]["time"], "value": _r(max(b1["high"], b2["high"]), current_price)}]}],
+                        idx, priority_bonus=4.0,
+                    )
+                    break
+
+    # Three Rising Valleys (Bulkowski: 5% failure, +41% avg rise) & Three Falling Peaks (12% failure)
+    if len(lows) >= 3:
+        v1, v2, v3 = lows[-3], lows[-2], lows[-1]
+        if v1["price"] < v2["price"] < v3["price"] and (v3["price"] - v1["price"]) >= atr_val * 1.4 and (n - 1 - v3["idx"]) <= 16:
+            peak_between = max((c["high"] for c in recent[v1["idx"]:v3["idx"] + 1]), default=current_price)
+            add_cand(
+                "Three Rising Valleys (Bulkowski Bullish)", "BULLISH", 84, peak_between,
+                f"Bulkowski Three Rising Valleys (5% failure, +41% avg rise): Progressive higher lows ({_fmt(v1['price'], current_price)} → {_fmt(v2['price'], current_price)} → {_fmt(v3['price'], current_price)}); confirm above {_fmt(peak_between, current_price)}.",
+                [{"name": "3 Rising Valleys", "color": "#10b981", "style": "solid", "width": 2,
+                  "points": [{"time": v1["time"], "value": _r(v1["price"], current_price)}, {"time": v2["time"], "value": _r(v2["price"], current_price)}, {"time": v3["time"], "value": _r(v3["price"], current_price)}]}],
+                v3["idx"], priority_bonus=3.0,
+            )
+    if len(highs) >= 3:
+        pk1, pk2, pk3 = highs[-3], highs[-2], highs[-1]
+        if pk1["price"] > pk2["price"] > pk3["price"] and (pk1["price"] - pk3["price"]) >= atr_val * 1.4 and (n - 1 - pk3["idx"]) <= 16:
+            trough_between = min((c["low"] for c in recent[pk1["idx"]:pk3["idx"] + 1]), default=current_price)
+            add_cand(
+                "Three Falling Peaks (Bulkowski Bearish)", "BEARISH", 82, trough_between,
+                f"Bulkowski Three Falling Peaks (12% failure): Lower highs ({_fmt(pk1['price'], current_price)} → {_fmt(pk2['price'], current_price)} → {_fmt(pk3['price'], current_price)}); confirm below {_fmt(trough_between, current_price)}.",
+                [{"name": "3 Falling Peaks", "color": "#ef4444", "style": "solid", "width": 2,
+                  "points": [{"time": pk1["time"], "value": _r(pk1["price"], current_price)}, {"time": pk2["time"], "value": _r(pk2["price"], current_price)}, {"time": pk3["time"], "value": _r(pk3["price"], current_price)}]}],
+                pk3["idx"], priority_bonus=2.0,
+            )
 
     return candidates
 

@@ -2625,6 +2625,60 @@ select:focus, input:focus {
   display: flex;
 }
 
+/* INSTITUTIONAL STUDY ENGINE (NISON + BULKOWSKI + LUXALGO VELA) */
+.study-engine-box {
+  background: rgba(12, 20, 36, 0.88);
+  border: 1px solid rgba(168, 85, 247, 0.35);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.study-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px;
+}
+
+.study-cell {
+  background: rgba(15, 23, 42, 0.82);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.study-cell.full-span {
+  grid-column: span 2;
+}
+
+.study-cell-title {
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.4px;
+  color: #c4b5fd;
+}
+
+.study-cell-body {
+  font-size: 11px;
+  line-height: 1.45;
+  color: #cbd5e1;
+}
+
+.vela-mode-pill {
+  font-size: 9.5px;
+  font-weight: 800;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(168, 85, 247, 0.18);
+  color: #d8b4fe;
+  border: 1px solid rgba(168, 85, 247, 0.42);
+}
+
 /* FOOTER */
 .footer {
   display: flex;

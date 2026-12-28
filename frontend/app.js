@@ -264,6 +264,7 @@ let ema50Series = null;
 let ema200Series = null;
 let vwapSeries = null;
 let supertrendSeries = null;
+let smartTrailSeries = null;
 let patternShapeSeries = [];
 let activePriceLines = [];
 let livePriceLine = null;
@@ -785,6 +786,7 @@ function initChart() {
   ema200Series = chart.addLineSeries({ color: "#a78bfa", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false, visible: false });
   vwapSeries = chart.addLineSeries({ color: "#22d3ee", lineWidth: 2, lineStyle: LightweightCharts.LineStyle.Dashed, priceLineVisible: false, lastValueVisible: true, title: "VWAP", visible: false });
   supertrendSeries = chart.addLineSeries({ color: "#10b981", lineWidth: 2, priceLineVisible: false, lastValueVisible: false, title: "Supertrend", visible: false });
+  smartTrailSeries = chart.addLineSeries({ color: "#c084fc", lineWidth: 2, lineStyle: LightweightCharts.LineStyle.Dashed, priceLineVisible: false, lastValueVisible: true, title: "Smart Trail", visible: false });
 
   // Sub-Pane: RSI (14) only (MACD & Stoch RSI removed)
   rsiChart = makeSubChart("rsiChartContainer");
@@ -849,6 +851,7 @@ function renderChartOverlays() {
 
   const showTpSl = document.getElementById("chkTpSl")?.checked ?? true;
   const showSt = document.getElementById("chkSupertrend")?.checked ?? false;
+  const showSmartTrail = document.getElementById("chkSmartTrail")?.checked ?? false;
   const showEmas = document.getElementById("chkEmas")?.checked ?? false;
   const showVwap = document.getElementById("chkVwap")?.checked ?? false;
   const showPatterns = document.getElementById("chkPatterns")?.checked ?? false;
@@ -859,6 +862,7 @@ function renderChartOverlays() {
   ema200Series.applyOptions({ visible: showEmas });
   if (vwapSeries) vwapSeries.applyOptions({ visible: showVwap });
   if (supertrendSeries) supertrendSeries.applyOptions({ visible: showSt });
+  if (smartTrailSeries) smartTrailSeries.applyOptions({ visible: showSmartTrail });
 
   clearPriceLines();
   clearPatternShapes();
@@ -1238,9 +1242,10 @@ function renderSignalAndPlan(a) {
     }
   }
 
-  // Render Live Order Book, Liquidity Walls, Footprint Chart & Adaptive SL-Failure Engine
+  // Render Live Order Book, Liquidity Walls, Footprint Chart, Adaptive SL & Nison/Bulkowski/Vela Engine
   renderOrderFlowBox(a);
   renderFootprintAndAdaptation(a);
+  renderInstitutionalStudy(a);
 
   // Update All Signals, Hit TPs (3+) & History/Date tab counts & render tabs cleanly
   const allSigs = Array.isArray(a.all_signals) ? a.all_signals : [];
@@ -1479,6 +1484,74 @@ function renderFootprintAndAdaptation(a) {
   }
 }
 
+function renderInstitutionalStudy(a) {
+  const st = a.institutional_study;
+  if (!st) return;
+  const dec = a.price_decimals ?? 2;
+  const nison = st.nison || {};
+  const bk = st.bulkowski || {};
+  const vela = st.vela || {};
+
+  const badge = document.getElementById("studyEngineBadge");
+  if (badge) {
+    const mode = vela.signal_mode || "NEUTRAL";
+    badge.textContent = `VELA ${mode}`;
+    badge.className = `tag mono ${mode.includes("CONFIRMATION") ? "tag-green" : (mode.includes("CONTRARIAN") ? "tag-gold" : "tag-cyan")}`;
+  }
+
+  const nEl = document.getElementById("studyNisonCell");
+  if (nEl) {
+    const lat = nison.latest;
+    const patTxt = lat
+      ? `<strong class="${lat.direction === "BULLISH" ? "text-green" : (lat.direction === "BEARISH" ? "text-red" : "text-gold")}">${lat.name}</strong>${nison.volume_confirmed ? ' <span class="tag tag-green" style="font-size:9px;">VOL ✓</span>' : ""}`
+      : `<span style="color:var(--text-muted);">No fresh reversal candle yet</span>`;
+    const spTxt = nison.spring_upthrust
+      ? `<div style="margin-top:2px; color:#38bdf8;">&#9889; ${nison.spring_upthrust.note}</div>`
+      : "";
+    const wArr = Array.isArray(nison.windows) ? nison.windows : [];
+    const wTxt = wArr.length
+      ? `<div style="margin-top:2px; color:#fde68a;">Window: ${wArr[wArr.length - 1].type.replace("_", " ")} ($${fmtPrice(wArr[wArr.length - 1].bottom, dec)}–$${fmtPrice(wArr[wArr.length - 1].top, dec)})</div>`
+      : "";
+    nEl.innerHTML = `${patTxt}${spTxt}${wTxt}`;
+  }
+
+  const bEl = document.getElementById("studyBulkowskiCell");
+  if (bEl) {
+    if (bk.matched) {
+      const failCls = bk.breakeven_failure_rate <= 6 ? "text-green" : (bk.breakeven_failure_rate >= 20 ? "text-red" : "text-gold");
+      const tgtTxt = bk.measure_rule_target ? ` · Measure Tgt: <strong class="mono">$${fmtPrice(bk.measure_rule_target, dec)}</strong>` : "";
+      const bustTxt = bk.busted_alert ? `<div style="margin-top:2px; color:#fca5a5;">&#9888; ${bk.busted_alert}</div>` : "";
+      bEl.innerHTML = `
+        <div><strong>${bk.reliability_grade}</strong>${bk.adam_eve_subtype ? ` (${bk.adam_eve_subtype})` : ""}</div>
+        <div class="mono" style="font-size:10.5px;">Fail: <strong class="${failCls}">${bk.breakeven_failure_rate}%</strong> · Retest: ${bk.throwback_pullback_rate}%${tgtTxt}</div>
+        ${bustTxt}
+      `;
+    } else {
+      const tgtTxt = bk.measure_rule_target ? ` · Measure Ref: $${fmtPrice(bk.measure_rule_target, dec)}` : "";
+      bEl.innerHTML = `<span style="color:var(--text-muted);">${bk.note || "Scanning for ranked Bulkowski formation"}${tgtTxt}</span>`;
+    }
+  }
+
+  const vEl = document.getElementById("studyVelaCell");
+  if (vEl && vela.available) {
+    const zCls = vela.range_zone === "DISCOUNT" ? "text-green" : (vela.range_zone === "PREMIUM" ? "text-red" : "text-gold");
+    const liqParts = [];
+    if (vela.eqh) liqParts.push(`EQH: $${fmtPrice(vela.eqh, dec)}`);
+    if (vela.eql) liqParts.push(`EQL: $${fmtPrice(vela.eql, dec)}`);
+    const ovHtml = vela.overflow_warning ? `<div style="margin-top:2px; color:#fca5a5;">&#9888; ${vela.overflow_warning}</div>` : "";
+    vEl.innerHTML = `
+      <div class="mono" style="font-size:10.5px;">
+        Smart Trail: <strong class="${vela.smart_trail_bias === "BULLISH" ? "text-green" : "text-red"}">${vela.smart_trail_bias} ($${fmtPrice(vela.smart_trail_level, dec)})</strong>
+        · Zone: <strong class="${zCls}">${vela.range_zone} (${vela.range_pct}%)</strong>
+        · Money Flow: <strong>${vela.money_flow}/100</strong>
+        · HyperWave: <strong>${vela.hyperwave >= 0 ? "+" : ""}${vela.hyperwave}</strong>
+        ${liqParts.length ? ` · ${liqParts.join(" / ")}` : ""}
+      </div>
+      ${ovHtml}
+    `;
+  }
+}
+
 function renderOrderFlowBox(a) {
   const of = a.order_flow || {};
   const badge = document.getElementById("ofBiasBadge");
@@ -1589,6 +1662,9 @@ function buildSignalChoiceCardHtml(s, dec, activeSig) {
   const btPill = (s.backtest_ratio && s.backtest_ratio > 0)
     ? `<span class="tag ${s.backtest_ratio > 85 ? "tag-green" : "tag-gold"} mono">BT ${s.backtest_ratio}%</span>`
     : "";
+  const velaPill = s.vela_mode
+    ? `<span class="vela-mode-pill mono">${s.vela_mode}</span>`
+    : "";
 
   const failReasonHtml = (isFailed && s.failure_analysis)
     ? `
@@ -1608,6 +1684,7 @@ function buildSignalChoiceCardHtml(s, dec, activeSig) {
         <span class="plan-side-badge ${p.side}" style="font-size:10px; padding:2px 7px;">${p.side}</span>
         <span class="tag tag-cyan mono">${s.timeframe.toUpperCase()}</span>
         ${btPill}
+        ${velaPill}
         <span class="tag ${tierCls} mono" style="margin-left:auto;">${tierTxt}</span>
       </div>
       <div class="tp-dot-strip">
@@ -2213,6 +2290,10 @@ async function fetchDashboard(force = false) {
       const stArr = a.chart_indicators?.supertrend || [];
       supertrendSeries.setData(stArr.map((pt) => ({ time: pt.time, value: pt.value, color: pt.color })));
     }
+    if (smartTrailSeries) {
+      const smArr = a.chart_indicators?.smart_trail || [];
+      smartTrailSeries.setData(smArr.map((pt) => ({ time: pt.time, value: pt.value })));
+    }
 
     renderIntradayStrip(a);
     renderKpis(payload);
@@ -2378,7 +2459,7 @@ function bindEvents() {
     });
   });
 
-  ["chkTpSl", "chkSupertrend", "chkVp", "chkPatterns", "chkStructure", "chkEmas", "chkVwap"].forEach((id) => {
+  ["chkTpSl", "chkSupertrend", "chkSmartTrail", "chkVp", "chkPatterns", "chkStructure", "chkEmas", "chkVwap"].forEach((id) => {
     const el = document.getElementById(id);
     if (el) {
       el.addEventListener("change", () => {
