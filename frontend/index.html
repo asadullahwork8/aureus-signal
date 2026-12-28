@@ -519,6 +519,23 @@
             <div class="of-walls-row mono" id="ofWallsRow">Scanning L2 bid/ask liquidity walls...</div>
           </div>
 
+          <!-- FOOTPRINT CHART & ADAPTIVE SL-FAILURE LEARNING ENGINE -->
+          <div class="fp-adapt-box" id="footprintAdaptiveBox">
+            <div class="validator-top">
+              <span class="validator-title">&#128099; FOOTPRINT CHART &amp; ADAPTIVE SL AI</span>
+              <span class="tag tag-cyan mono" id="fpBiasBadge">SCANNING</span>
+            </div>
+            <div class="fp-pills" id="fpStatusPills"></div>
+            <div class="fp-mini-bars mono" id="fpCandleBars"></div>
+            <div class="adapt-box" id="slAdaptBox">
+              <div class="adapt-head">
+                <span class="adapt-title">&#129302; AI SL-FAILURE LEARNING &amp; ADAPTATION</span>
+                <span class="tag tag-gold mono" id="slAdaptMultBadge">SL 1.05x ATR</span>
+              </div>
+              <div class="adapt-list" id="slAdaptList">Studying prior SL failures to adapt live signals...</div>
+            </div>
+          </div>
+
           <!-- 6-TAB SIGNAL & MULTI-TIMEFRAME HUB (Primary | Alt | All Signals | Hit TPs 3+ | By Date | MTF Trends) -->
           <div class="signal-tabs" id="signalTabs">
             <button type="button" class="signal-tab-btn active" data-tab="primary">Primary (&gt;84%)</button>
@@ -578,6 +595,7 @@
 
               <!-- SIGNAL LIFECYCLE HISTORY (MACHINE LOCAL TIMESTAMPS: GIVEN -> ENTRY -> TP1..TP4 / SL FAIL) -->
               <div class="lifecycle-strip" id="planLifecycleBox"></div>
+              <div class="fail-reason-box hidden" id="planFailReasonBox"></div>
 
               <div class="plan-notes">
                 <div><strong>Trigger:</strong> <span id="planTrigger">--</span></div>

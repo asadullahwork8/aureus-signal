@@ -2286,6 +2286,98 @@ select:focus, input:focus {
 .lc-chip.hit { border-color: rgba(16, 185, 129, 0.55); color: #34d399; background: var(--green-dim); font-weight: 700; }
 .lc-chip.fail { border-color: rgba(239, 68, 68, 0.65); color: #f87171; background: var(--red-dim); font-weight: 700; }
 
+/* FOOTPRINT CHART & ADAPTIVE SL-FAILURE LEARNING BOX */
+.fp-adapt-box {
+  background: var(--bg-input);
+  border: 1px solid rgba(167, 139, 250, 0.35);
+  border-radius: var(--radius-sm);
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.fp-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.fp-mini-bars {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.fp-bar-chip {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 4px 3px;
+  text-align: center;
+  font-size: 9.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.fp-bar-chip.bull { border-color: rgba(16, 185, 129, 0.45); }
+.fp-bar-chip.bear { border-color: rgba(239, 68, 68, 0.45); }
+
+.adapt-box {
+  background: rgba(245, 185, 66, 0.06);
+  border: 1px solid rgba(245, 185, 66, 0.28);
+  border-radius: 6px;
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.adapt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.adapt-title {
+  font-size: 10.5px;
+  font-weight: 800;
+  color: var(--gold);
+  letter-spacing: 0.4px;
+}
+
+.adapt-list {
+  font-size: 11px;
+  color: #dce6f5;
+  line-height: 1.4;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.fail-reason-box {
+  background: rgba(239, 68, 68, 0.1);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  border-left: 3px solid var(--red);
+  border-radius: 6px;
+  padding: 7px 9px;
+  font-size: 11px;
+  color: #fecaca;
+  line-height: 1.42;
+}
+
+.fail-reason-box strong {
+  color: #f87171;
+}
+
+.fail-reason-adapt {
+  margin-top: 3px;
+  color: #7dd3fc;
+  font-size: 10.5px;
+}
+
 .tp-dot-strip {
   display: flex;
   gap: 5px;

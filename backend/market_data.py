@@ -621,9 +621,13 @@ async def fetch_order_book_and_order_flow(
     bid_walls = [{"price": x[0], "qty": round(x[1], 3), "usd": round(x[2], 0)} for x in sorted(top_bids, key=lambda x: x[0], reverse=True)]
     ask_walls = [{"price": x[0], "qty": round(x[1], 3), "usd": round(x[2], 0)} for x in sorted(top_asks, key=lambda x: x[0])]
 
-    # Compute real Aggressive Order Flow Delta (Buy market orders vs Sell market orders)
+    # Compute real Aggressive Order Flow Delta + Price-Level Footprint Ladder (Bid vs Ask clusters)
     buy_flow_usd = 0.0
     sell_flow_usd = 0.0
+    # Bin step for footprint ladder around mid price
+    step_p = max(round((mid_ob + price_offset) * 0.00025, dec), 10 ** (-dec))
+    ladder_bins: Dict[float, Dict[str, float]] = {}
+
     for tr in trades:
         if trade_src == "bybit":
             p = float(tr.get("price", 0))
@@ -632,14 +636,32 @@ async def fetch_order_book_and_order_flow(
         else:
             p = float(tr.get("p", tr.get("price", 0)))
             q = float(tr.get("q", tr.get("qty", 0)))
-            # Binance: m / isBuyerMaker == True means seller was aggressor (market sell)
             is_maker_buyer = tr.get("m", tr.get("isBuyerMaker", False))
             is_buy_aggr = not bool(is_maker_buyer)
         notional = p * q
+        adj_p = p + price_offset
+        lvl = round(round(adj_p / step_p) * step_p, dec)
+        slot = ladder_bins.setdefault(lvl, {"bid_usd": 0.0, "ask_usd": 0.0})
         if is_buy_aggr:
             buy_flow_usd += notional
+            slot["ask_usd"] += notional
         else:
             sell_flow_usd += notional
+            slot["bid_usd"] += notional
+
+    footprint_ladder = [
+        {
+            "price": lvl,
+            "bid_usd": round(vals["bid_usd"], 0),
+            "ask_usd": round(vals["ask_usd"], 0),
+            "delta_usd": round(vals["ask_usd"] - vals["bid_usd"], 0),
+            "imbalance": (
+                "BUY" if vals["ask_usd"] >= max(vals["bid_usd"], 1.0) * 2.5
+                else ("SELL" if vals["bid_usd"] >= max(vals["ask_usd"], 1.0) * 2.5 else "EVEN")
+            ),
+        }
+        for lvl, vals in sorted(ladder_bins.items(), key=lambda kv: kv[0], reverse=True)
+    ][:10]
 
     total_flow = max(buy_flow_usd + sell_flow_usd, 1e-6)
     delta_pct = round(((buy_flow_usd - sell_flow_usd) / total_flow) * 100.0, 1) if (buy_flow_usd + sell_flow_usd) > 0 else 0.0
@@ -674,6 +696,7 @@ async def fetch_order_book_and_order_flow(
         "order_flow_delta_pct": delta_pct,
         "bid_walls": bid_walls,
         "ask_walls": ask_walls,
+        "footprint_ladder": footprint_ladder,
         "liquidity_bias": liq_bias,
         "order_flow_score": of_score,
         "summary": summary,

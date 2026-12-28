@@ -227,6 +227,14 @@ function updateLiveSharedProgress(livePrice) {
     prog.status = "FAILED";
     lc.sl_hit_ts = nowSec;
     sig.failed = true;
+    if (!sig.failure_analysis) {
+      sig.failure_analysis = {
+        code: "LIVE_SL_HIT",
+        title: "Stop-Loss Hit Before TP1",
+        reason: `Live price reached Stop-Loss ($${fmtPrice(plan.stop_loss, state.data?.analysis?.price_decimals ?? 2)}) before TP1 — marked FAILED in history.`,
+        adaptation: "AI SL learner will incorporate this stop-out on next candle close.",
+      };
+    }
     changed = true;
   } else {
     if (!prog.tp1Hit && (isBuy ? p >= plan.tp1 : p <= plan.tp1)) { prog.tp1Hit = true; lc.tp1_hit_ts = nowSec; changed = true; }
@@ -1230,8 +1238,9 @@ function renderSignalAndPlan(a) {
     }
   }
 
-  // Render Live Order Book, Liquidity Walls & Order Flow Map
+  // Render Live Order Book, Liquidity Walls, Footprint Chart & Adaptive SL-Failure Engine
   renderOrderFlowBox(a);
+  renderFootprintAndAdaptation(a);
 
   // Update All Signals, Hit TPs (3+) & History/Date tab counts & render tabs cleanly
   const allSigs = Array.isArray(a.all_signals) ? a.all_signals : [];
@@ -1381,10 +1390,92 @@ function renderSignalAndPlan(a) {
   document.getElementById("planTrigger").textContent = plan.trigger;
   document.getElementById("planInvalidation").textContent = plan.invalidation;
 
-  // Render exact machine-time Lifecycle Timeline inside Primary/Alternate Plan card
+  // Render exact machine-time Lifecycle Timeline & SL Failure Reason inside Primary/Alternate Plan card
   const lcBox = document.getElementById("planLifecycleBox");
   if (lcBox) {
     lcBox.innerHTML = buildLifecycleHtml(shared);
+  }
+  const failBox = document.getElementById("planFailReasonBox");
+  if (failBox) {
+    const fa = shared?.failure_analysis;
+    const isFail = !!(shared?.failed || prog.failed || prog.slHit || prog.status === "FAILED");
+    if (isFail && fa) {
+      failBox.classList.remove("hidden");
+      failBox.innerHTML = `
+        <div><strong>&#9888; FAILED REASON [${fa.title}]:</strong> ${fa.reason}</div>
+        <div class="fail-reason-adapt">&#129302; <strong>AI Adaptation:</strong> ${fa.adaptation}</div>
+      `;
+    } else if (shared?.adapted_by_ai && shared?.adaptation_note) {
+      failBox.classList.remove("hidden");
+      failBox.style.borderColor = "rgba(56, 189, 248, 0.45)";
+      failBox.style.borderLeftColor = "#38bdf8";
+      failBox.style.background = "rgba(56, 189, 248, 0.08)";
+      failBox.innerHTML = `<div style="color:#bae6fd;">&#129302; <strong>AI Adapted From Prior SL Hits:</strong> ${shared.adaptation_note}</div>`;
+    } else {
+      failBox.classList.add("hidden");
+      failBox.removeAttribute("style");
+    }
+  }
+}
+
+function renderFootprintAndAdaptation(a) {
+  const fp = a.footprint || {};
+  const ad = a.sl_adaptation || {};
+
+  const badge = document.getElementById("fpBiasBadge");
+  if (badge) {
+    if (!fp.available) {
+      badge.textContent = "OFFLINE";
+      badge.className = "tag tag-gold mono";
+    } else {
+      badge.textContent = `${fp.footprint_bias} (${fp.footprint_score >= 0 ? "+" : ""}${fp.footprint_score})`;
+      badge.className = `tag mono ${fp.footprint_bias === "BULLISH" ? "tag-green" : (fp.footprint_bias === "BEARISH" ? "tag-red" : "tag-gold")}`;
+    }
+  }
+
+  const pillsEl = document.getElementById("fpStatusPills");
+  if (pillsEl && fp.available) {
+    const pList = [];
+    pList.push(`<span class="tag ${fp.cvd_trend === "BULLISH" ? "tag-green" : (fp.cvd_trend === "BEARISH" ? "tag-red" : "tag-gold")} mono">CVD: ${fp.cvd_trend}</span>`);
+    if (fp.absorption && fp.absorption !== "NONE") {
+      pList.push(`<span class="tag ${fp.absorption.includes("BUY") ? "tag-green" : "tag-red"} mono">${fp.absorption.replace("_", " ")}</span>`);
+    }
+    if (fp.stacked_imbalance && fp.stacked_imbalance !== "NONE") {
+      pList.push(`<span class="tag ${fp.stacked_imbalance.includes("BUY") ? "tag-green" : "tag-red"} mono">STACKED ${fp.stacked_imbalance.replace("_", " ")}</span>`);
+    }
+    if (fp.delta_divergence && fp.delta_divergence !== "NONE") {
+      pList.push(`<span class="tag tag-cyan mono">${fp.delta_divergence.replace("_", " ")}</span>`);
+    }
+    pillsEl.innerHTML = pList.join("");
+  }
+
+  const barsEl = document.getElementById("fpCandleBars");
+  if (barsEl && Array.isArray(fp.candle_footprints)) {
+    barsEl.innerHTML = fp.candle_footprints.map((b) => {
+      const isBull = b.delta >= 0;
+      const shortTag = b.tag === "BUY_ABSORPTION" ? "BUY ABS" : (b.tag === "SELL_ABSORPTION" ? "SELL ABS" : (b.tag === "BUY_IMBALANCE" ? "BUY IMB" : (b.tag === "SELL_IMBALANCE" ? "SELL IMB" : "EVEN")));
+      return `
+        <div class="fp-bar-chip ${isBull ? "bull" : "bear"}" title="Time: ${fmtMachineShortTime(b.time)} | POC: $${b.poc} | Ask: ${b.ask_vol} vs Bid: ${b.bid_vol}">
+          <span style="color:var(--text-muted);">${fmtMachineShortTime(b.time)}</span>
+          <strong class="${isBull ? "text-green" : "text-red"}">${b.delta_pct >= 0 ? "+" : ""}${b.delta_pct}%</strong>
+          <span style="font-size:8.5px; color:#cbd5e1;">${shortTag}</span>
+        </div>
+      `;
+    }).join("");
+  }
+
+  const multBadge = document.getElementById("slAdaptMultBadge");
+  if (multBadge) {
+    multBadge.textContent = `SL ${ad.adapted_sl_mult ?? 1.05}x ATR · ${ad.total_sl_studied ?? 0} SL Studied`;
+  }
+
+  const listEl = document.getElementById("slAdaptList");
+  if (listEl) {
+    const items = Array.isArray(ad.active_adaptations) ? ad.active_adaptations : [];
+    const causesHtml = (Array.isArray(ad.top_causes) && ad.top_causes.length)
+      ? `<div style="margin-bottom:3px; color:var(--text-muted);">Top SL Causes: ${ad.top_causes.map((c) => `<strong>${c.label} (${c.count})</strong>`).join(" · ")}</div>`
+      : "";
+    listEl.innerHTML = causesHtml + items.map((line) => `<div>&bull; ${line}</div>`).join("");
   }
 }
 
@@ -1499,6 +1590,17 @@ function buildSignalChoiceCardHtml(s, dec, activeSig) {
     ? `<span class="tag ${s.backtest_ratio > 85 ? "tag-green" : "tag-gold"} mono">BT ${s.backtest_ratio}%</span>`
     : "";
 
+  const failReasonHtml = (isFailed && s.failure_analysis)
+    ? `
+      <div class="fail-reason-box">
+        <div><strong>&#9888; Failure Reason [${s.failure_analysis.title}]:</strong> ${s.failure_analysis.reason}</div>
+        <div class="fail-reason-adapt">&#129302; <strong>AI Adapted:</strong> ${s.failure_analysis.adaptation}</div>
+      </div>
+    `
+    : (s.adapted_by_ai && s.adaptation_note
+      ? `<div style="font-size:10px; color:#7dd3fc;">&#129302; AI Adapted (SL ${s.sl_atr_mult}x ATR): ${s.adaptation_note}</div>`
+      : "");
+
   return `
     <div class="sig-choice-card ${isSelected ? "selected" : ""} ${isFailed ? "failed-card" : ""}">
       <div class="sig-choice-top">
@@ -1515,13 +1617,14 @@ function buildSignalChoiceCardHtml(s, dec, activeSig) {
         ${p.tp4 ? `<span class="tp-dot ${pr.tp4Hit ? "hit" : ""}">TP4 ${pr.tp4Hit ? "✓" : ""} $${fmtPrice(p.tp4, dec)}</span>` : ""}
       </div>
       <div class="lifecycle-strip">${buildLifecycleHtml(s)}</div>
+      ${failReasonHtml}
       <div class="sig-choice-levels mono">
         <div><span style="color:var(--text-muted)">ENTRY:</span> $${fmtPrice(p.entry_mid, dec)}</div>
         <div class="text-red"><span>SL:</span> $${fmtPrice(p.stop_loss, dec)}</div>
         <div class="text-gold"><span>SCORE:</span> ${s.setup_score}%</div>
       </div>
       <div class="sig-choice-foot">
-        <span>${s.reason_summary || "Trendline + RSI + Order Flow"}</span>
+        <span>${s.reason_summary || "Footprint + Trendline + RSI"}</span>
         <button type="button" class="${isSelected ? "btn-gold" : "mini-btn"} select-sig-btn" data-sig-id="${s.signal_id}">
           ${isSelected ? "📌 Pinned in Primary" : "Select & Pin"}
         </button>

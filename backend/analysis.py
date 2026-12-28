@@ -20,6 +20,11 @@ from backend.sniper_engine import (
     _best_outer_trendline,
     _calc_local_atr,
 )
+from backend.footprint_adaptive import (
+    analyze_footprint_chart,
+    diagnose_sl_failure,
+    compute_sl_adaptation_profile,
+)
 
 
 def _decimals_for_price(price: float) -> int:
@@ -718,21 +723,20 @@ def scan_timeframe_signals(
     htf_rsi: Optional[float] = None,
     pattern_dir: str = "NEUTRAL",
     order_flow: Optional[Dict[str, Any]] = None,
-) -> Tuple[List[Dict[str, Any]], int]:
+    footprint: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[Dict[str, Any]], int, Dict[str, Any]]:
     """
-    Deterministic Closed-Candle Signal Scanner powered by TRENDLINE + RSI + ORDER BOOK / LIQUIDITY FLOW:
+    Deterministic Closed-Candle Signal Scanner powered by:
+    TRENDLINE + RSI + ORDER BOOK / LIQUIDITY + FOOTPRINT CHART + ADAPTIVE SL-FAILURE LEARNING!
     - NO DAILY SIGNAL LIMIT (unlimited signals in both Primary & Alternate!)
-    - Signal Time = Exact Issued Time (candle close timestamp = c['time'] + tf_sec), formatted in user machine time!
-    - Full Lifecycle History: Given Time -> Entry Hit Time -> TP1/TP2/TP3/TP4 Hit Times OR FAILED (SL Hit) Time!
-    - Priority & Promotion:
-        * Backtest win ratio > 85% -> Promoted to PRIMARY & TOP PRIORITY!
-        * >= 90% -> Priority 1 Primary
-        * > 84% (>= 85%) -> Primary
-        * 75%–84% -> Alternate
+    - Signal Time = Exact Issued Time (candle close timestamp = c['time'] + tf_sec)
+    - Full Lifecycle History: Given Time -> Entry Hit Time -> TP1..TP4 Hit Times OR FAILED (SL Hit) Time + Exact Failure Reason!
+    - Adaptive Learning: Studies prior SL failures on this timeframe and adapts SL buffer, HTF filter,
+      RSI entry band, and Footprint Delta trap protection on active/new signals!
     """
     n = len(candles)
     if n < 30:
-        return [], 0
+        return [], 0, compute_sl_adaptation_profile([], timeframe in ("1m", "5m", "15m", "30m", "1h"))
 
     tf_sec = TF_SECONDS_MAP.get(timeframe, 900)
     is_intraday = timeframe in ("1m", "5m", "15m", "30m", "1h")
@@ -743,9 +747,9 @@ def scan_timeframe_signals(
     st_data = supertrend_calc(candles, period=10, multiplier=2.1 if is_intraday else 2.8)
     atrs = st_data.get("raw_atrs") or []
     if len(atrs) != n:
-        return [], 0
+        return [], 0, compute_sl_adaptation_profile([], is_intraday)
 
-    # Order book & liquidity context (applied to recent live/active setups)
+    # Order book & Footprint context (applied to recent/live bars)
     of = order_flow or {}
     of_avail = bool(of.get("available"))
     of_bias = of.get("liquidity_bias", "NEUTRAL")
@@ -753,11 +757,19 @@ def scan_timeframe_signals(
     ask_walls = of.get("ask_walls") or []
     bid_walls = of.get("bid_walls") or []
 
+    fp = footprint or {}
+    fp_avail = bool(fp.get("available"))
+    fp_bias = fp.get("footprint_bias", "NEUTRAL")
+    fp_abs = fp.get("absorption", "NONE")
+    fp_stack = fp.get("stacked_imbalance", "NONE")
+    fp_div = fp.get("delta_divergence", "NONE")
+
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     today_ymd = (now_utc.year, now_utc.month, now_utc.day)
     closed_end = n - 1  # Strictly closed bars so signals NEVER repaint!
 
     signals_found: List[Dict[str, Any]] = []
+    prior_failures_seen: List[Dict[str, Any]] = []
     today_count = 0
     cooldown_until = 20
     scan_start = max(20, closed_end - 80)
@@ -941,16 +953,34 @@ def scan_timeframe_signals(
                 if (c["close"] - prev_lo) >= atr_i * 1.4 or c["close"] < prev_lo:
                     sc += 8
 
-            # 7. Order Book + Liquidity & Order Flow Map Adjustment (for live/recent bars within 10 bars)
+            # 7. Order Book + Liquidity & Footprint Chart Integration (Bid/Ask Absorption, Delta, Imbalance)
+            # Compute local closed-candle footprint delta proxy (no look-ahead!)
+            c_close_pos = (c["close"] - c["low"]) / c_rng
+            bar_delta_pct = round(((0.15 + 0.70 * c_close_pos) * 2.0 - 1.0) * 100.0, 1)
+            bar_buy_abs = vol_ok and (min(c["open"], c["close"]) - c["low"]) >= c_rng * 0.42 and c_close_pos >= 0.52
+            bar_sell_abs = vol_ok and (c["high"] - max(c["open"], c["close"])) >= c_rng * 0.42 and c_close_pos <= 0.48
+
+            want_dir = "BULLISH" if cand_side == "BUY" else "BEARISH"
+            if cand_side == "BUY":
+                if bar_buy_abs or bar_delta_pct >= 36.0:
+                    sc = min(100, sc + 6)
+                    reasons_hit.append("Footprint Buy Absorption" if bar_buy_abs else f"Footprint Delta +{bar_delta_pct:.0f}%")
+                elif bar_sell_abs or bar_delta_pct <= -36.0:
+                    sc = max(0, sc - 6)
+            else:
+                if bar_sell_abs or bar_delta_pct <= -36.0:
+                    sc = min(100, sc + 6)
+                    reasons_hit.append("Footprint Sell Absorption" if bar_sell_abs else f"Footprint Delta {bar_delta_pct:.0f}%")
+                elif bar_buy_abs or bar_delta_pct >= 36.0:
+                    sc = max(0, sc - 6)
+
             if of_avail and (closed_end - i) <= 10:
-                want_dir = "BULLISH" if cand_side == "BUY" else "BEARISH"
                 if of_bias == want_dir:
-                    boost = 8 if abs(of_score) >= 25 else 5
+                    boost = 7 if abs(of_score) >= 25 else 4
                     sc = min(100, sc + boost)
-                    reasons_hit.append(f"Order Book & Flow {want_dir} ({of_score:+.0f})")
+                    reasons_hit.append(f"Order Book {want_dir} ({of_score:+.0f})")
                 elif of_bias != "NEUTRAL" and of_bias != want_dir:
                     sc = max(0, sc - 5)
-                # Liquidity wall protection: penalize if a massive opposing wall sits right in front of entry
                 if cand_side == "BUY" and ask_walls:
                     near_ask = ask_walls[0]["price"]
                     if c["close"] < near_ask and (near_ask - c["close"]) <= atr_i * 0.45:
@@ -960,27 +990,59 @@ def scan_timeframe_signals(
                     if c["close"] > near_bid and (c["close"] - near_bid) <= atr_i * 0.45:
                         sc = max(0, sc - 4)
 
+            if fp_avail and (closed_end - i) <= 10:
+                if fp_bias == want_dir:
+                    sc = min(100, sc + 5)
+                if (cand_side == "BUY" and (fp_abs == "BUY_ABSORPTION" or fp_stack == "BUY_IMBALANCE" or fp_div == "BULLISH_DIVERGENCE")) or (
+                    cand_side == "SELL" and (fp_abs == "SELL_ABSORPTION" or fp_stack == "SELL_IMBALANCE" or fp_div == "BEARISH_DIVERGENCE")
+                ):
+                    sc = min(100, sc + 4)
+                elif (cand_side == "BUY" and (fp_abs == "SELL_ABSORPTION" or fp_div == "BEARISH_DIVERGENCE")) or (
+                    cand_side == "SELL" and (fp_abs == "BUY_ABSORPTION" or fp_div == "BULLISH_DIVERGENCE")
+                ):
+                    sc = max(0, sc - 7)
+
+            # 8. REAL ADAPTIVE SL-FAILURE LEARNING: Apply rules learned from prior SL hits on this timeframe!
+            live_adapt = compute_sl_adaptation_profile(prior_failures_seen, is_intraday)
+            if live_adapt["penalize_counter_htf"]:
+                if (cand_side == "BUY" and htf_bias == "BEARISH") or (cand_side == "SELL" and htf_bias == "BULLISH"):
+                    sc = max(0, sc - 12)
+            if live_adapt["tighten_rsi"]:
+                if (cand_side == "BUY" and r_i > 60.5) or (cand_side == "SELL" and r_i < 39.5):
+                    sc = max(0, sc - 8)
+            if live_adapt["require_footprint_guard"]:
+                if (cand_side == "BUY" and bar_delta_pct < 0) or (cand_side == "SELL" and bar_delta_pct > 0):
+                    sc = max(0, sc - 8)
+
             if sc > best_score:
                 best_score = sc
                 best_side = cand_side
-                best_reason = " + ".join(reasons_hit[:3]) if reasons_hit else "Trendline + RSI + Order Flow"
+                best_reason = " + ".join(reasons_hit[:3]) if reasons_hit else "Footprint + Trendline + RSI"
 
         # Tier Gate: Primary > 84% (>=85%, priority >=90%), Alternate 75-84%, <75% rejected! NO DAILY LIMIT!
         if best_score < 75 or not best_side:
             i += 1
             continue
 
+        # Compute live adapted SL ATR multiplier from prior SL-hit post-mortems (prevents repeating stop-hunts!)
+        cur_adapt = compute_sl_adaptation_profile(prior_failures_seen, is_intraday)
+        adapted_sl_mult = cur_adapt["adapted_sl_mult"]
+        was_adapted = len(prior_failures_seen) > 0 and (
+            adapted_sl_mult > cur_adapt["base_sl_mult"]
+            or cur_adapt["penalize_counter_htf"]
+            or cur_adapt["tighten_rsi"]
+            or cur_adapt["require_footprint_guard"]
+        )
+
         tier = "PRIMARY" if best_score >= 85 else "ALTERNATE"
-        # Signal GIVEN time = exact candle close timestamp when bot issues the signal (NOT open time!)
+        # Signal GIVEN time = exact closed-candle close timestamp when bot issues the signal (deterministic across all clocks!)
         given_ts = int(c["time"]) + tf_sec
-        if given_ts > int(now_utc.timestamp()):
-            given_ts = int(now_utc.timestamp())
         dt_given = datetime.datetime.fromtimestamp(given_ts, datetime.timezone.utc)
         is_today = (dt_given.year, dt_given.month, dt_given.day) == today_ymd
 
         side = best_side
         entry_mid = _r(c["close"], current_price)
-        risk = max(atr_i * (1.05 if is_intraday else 1.25), entry_mid * (0.00095 if is_intraday else 0.003))
+        risk = max(atr_i * adapted_sl_mult, entry_mid * (0.00095 if is_intraday else 0.003))
         band = risk * 0.18
         if side == "BUY":
             entry_zone = [_r(entry_mid - band, current_price), _r(entry_mid + band, current_price)]
@@ -1019,22 +1081,25 @@ def scan_timeframe_signals(
         }
         ez_lo, ez_hi = min(entry_zone), max(entry_zone)
         done_idx = closed_end
+        entry_bar_idx = i + 1
+        sl_bar_idx = None
 
         for j in range(i + 1, n):
             cj = candles[j]
             hi, lo = cj["high"], cj["low"]
-            bar_ts = int(cj["time"])
+            bar_ts = max(int(cj["time"]), given_ts)
 
             # 1. Check when Entry Point hits AFTER the signal was given
             if not prog["entryHit"]:
                 if lo <= ez_hi and hi >= ez_lo:
                     prog["entryHit"] = True
                     lifecycle["entry_hit_ts"] = bar_ts
+                    entry_bar_idx = j
                 elif (side == "BUY" and cj["open"] <= ez_hi) or (side == "SELL" and cj["open"] >= ez_lo):
                     prog["entryHit"] = True
                     lifecycle["entry_hit_ts"] = bar_ts
+                    entry_bar_idx = j
                 else:
-                    # If price ran straight to SL before entry zone was even touched, cancel/skip entry
                     continue
 
             # 2. Track exact TP1 / TP2 / TP3 / TP4 hit times or SL FAIL time!
@@ -1044,6 +1109,7 @@ def scan_timeframe_signals(
                     prog["failed"] = True
                     prog["status"] = "FAILED"
                     lifecycle["sl_hit_ts"] = bar_ts
+                    sl_bar_idx = j
                     done_idx = j
                     break
                 if not prog["tp1Hit"] and hi >= tp1:
@@ -1071,6 +1137,7 @@ def scan_timeframe_signals(
                     prog["failed"] = True
                     prog["status"] = "FAILED"
                     lifecycle["sl_hit_ts"] = bar_ts
+                    sl_bar_idx = j
                     done_idx = j
                     break
                 if not prog["tp1Hit"] and lo <= tp1:
@@ -1093,6 +1160,23 @@ def scan_timeframe_signals(
                     done_idx = j
                     break
 
+        # If signal FAILED by hitting SL first, diagnose EXACT failure reason & circumstances and feed into AI learner!
+        failure_analysis = None
+        if prog["failed"] and sl_bar_idx is not None:
+            failure_analysis = diagnose_sl_failure(
+                side=side,
+                entry_mid=entry_mid,
+                sl=sl,
+                tp1=tp1,
+                entry_idx=entry_bar_idx,
+                sl_idx=sl_bar_idx,
+                candles=candles,
+                atr_at_entry=atr_i,
+                rsi_at_entry=r_i,
+                htf_bias=htf_bias,
+                ref_price=current_price,
+            )
+
         if is_today:
             today_count += 1
 
@@ -1105,12 +1189,16 @@ def scan_timeframe_signals(
         )
 
         sig_id = f"{symbol}-{timeframe.upper()}-{dt_given.strftime('%m%d-%H%M')}"
-        signals_found.append({
+        sig_rec = {
             "has_active_signal": True,
             "tier": tier,
             "timeframe": timeframe,
             "status": prog["status"],
             "failed": prog["failed"],
+            "failure_analysis": failure_analysis,
+            "adapted_by_ai": was_adapted,
+            "sl_atr_mult": adapted_sl_mult,
+            "adaptation_note": cur_adapt["active_adaptations"][0] if was_adapted else None,
             "signal_id": sig_id,
             "date_iso": dt_given.strftime("%Y-%m-%d"),
             "date_short": dt_given.strftime("%b %d"),
@@ -1138,8 +1226,8 @@ def scan_timeframe_signals(
                 "tier": tier,
                 "timeframe": timeframe,
                 "setup_score": best_score,
-                "strategy": "AUREUS Trendline + RSI + Order Flow Sniper",
-                "market_fit": f"{best_reason} · Strict R:R > 3:1 · Move SL to BE at TP1",
+                "strategy": "AUREUS Footprint + Trendline + RSI Adaptive Sniper",
+                "market_fit": f"{best_reason} · SL {adapted_sl_mult}x ATR · R:R > 3:1",
                 "entry_zone": entry_zone,
                 "entry_mid": entry_mid,
                 "stop_loss": sl,
@@ -1155,7 +1243,10 @@ def scan_timeframe_signals(
                 "invalidation": f"{timeframe.upper()} candle close {'below' if side == 'BUY' else 'above'} {sl} invalidates this setup.",
                 "trigger": f"{best_reason} (RSI {r_i:.1f}). Book 35% at TP1 & move SL to Breakeven.",
             },
-        })
+        }
+        signals_found.append(sig_rec)
+        if failure_analysis is not None:
+            prior_failures_seen.append(sig_rec)
         cooldown_until = min(done_idx + 2, i + 4) if prog["status"] != "ACTIVE" else (i + 5)
         i = cooldown_until
 
@@ -1165,7 +1256,6 @@ def scan_timeframe_signals(
     if len(resolved) >= 2:
         tf_bt_ratio = round((len(wins) / len(resolved)) * 100.0, 1)
     else:
-        # Fallback to GG-Pro validator backtest on the same timeframe candles
         val_tf = run_validator_backtest(candles, st_data, e21_arr, rsi_arr, is_intraday=is_intraday)
         tf_bt_ratio = float(val_tf.get("tp1_hit_rate_pct", 0.0))
 
@@ -1180,7 +1270,8 @@ def scan_timeframe_signals(
             s["priority_label"] = f"BT {tf_bt_ratio:.0f}% >85% PRIMARY"
             s["plan"]["title"] = f"BT {tf_bt_ratio:.0f}% PRIMARY ({s['setup_score']}%) · {timeframe.upper()} {s['plan']['side']} (R:R 3.5:1)"
 
-    return signals_found, today_count
+    final_adapt_profile = compute_sl_adaptation_profile(prior_failures_seen, is_intraday)
+    return signals_found, today_count, final_adapt_profile
 
 
 def compute_deterministic_shared_signal(
@@ -1195,12 +1286,13 @@ def compute_deterministic_shared_signal(
     mtf_candles: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     mtf_trends: Optional[Dict[str, Any]] = None,
     order_flow: Optional[Dict[str, Any]] = None,
+    footprint: Optional[Dict[str, Any]] = None,
 ):
     """
-    Deterministic Global Shared Signal Bundle (Trendline + RSI + Order Book/Liquidity Flow):
+    Deterministic Global Shared Signal Bundle (Footprint + Trendline + RSI + Order Book + Adaptive SL Learner):
     - UNLIMITED daily signals (no 7/day cap!)
     - Priority: Backtest Ratio > 85% (promoted to PRIMARY & top priority) -> >= 90% Elite -> > 84% Primary -> 75-84% Alternate
-    - Full Lifecycle History including FAILED (SL Hit) signals + exact Entry / TP1..TP4 / SL hit timestamps!
+    - Full Lifecycle History including FAILED (SL Hit) signals + exact Entry / TP1..TP4 / SL hit timestamps + Root Failure Reason!
     """
     live_gate_score = int((sniper_gate or {}).get("confluence_score", 0))
     missing_checks = [c["label"] for c in (sniper_gate or {}).get("checks", []) if not c.get("passed")]
@@ -1209,7 +1301,7 @@ def compute_deterministic_shared_signal(
     pat_neck = (pattern_info or {}).get("neckline")
 
     # 1. Scan Active Timeframe
-    tf_sigs, today_cnt = scan_timeframe_signals(
+    tf_sigs, today_cnt, active_adapt = scan_timeframe_signals(
         symbol=symbol,
         timeframe=timeframe,
         candles=candles,
@@ -1218,6 +1310,7 @@ def compute_deterministic_shared_signal(
         htf_rsi=htf_rsi,
         pattern_dir=pat_dir,
         order_flow=order_flow,
+        footprint=footprint,
     )
 
     # 2. Scan Multi-Timeframes (5m, 15m, 30m, 1h, 4h, 1d) for Active, Hit-TP, FAILED (SL Hit), & Date-Wise History!
@@ -1252,7 +1345,7 @@ def compute_deterministic_shared_signal(
                 continue
             htf_key = "1h" if mtf_k in ("5m", "15m", "30m") else "1d"
             htf_item = trend_lookup.get(htf_key) or {}
-            m_sigs, _ = scan_timeframe_signals(
+            m_sigs, _, _ = scan_timeframe_signals(
                 symbol=symbol,
                 timeframe=mtf_k,
                 candles=mc,
@@ -1261,6 +1354,7 @@ def compute_deterministic_shared_signal(
                 htf_rsi=htf_item.get("rsi14"),
                 pattern_dir=htf_item.get("trend", "NEUTRAL"),
                 order_flow=order_flow,
+                footprint=footprint,
             )
             _ingest_sigs(m_sigs, max_per_tier=2)
 
@@ -1389,7 +1483,14 @@ def compute_deterministic_shared_signal(
     else:
         alternate_sig = None
 
-    return primary_sig, alternate_sig, all_signals, hit_tp_signals, top_hit_tp_signals, signals_by_date, signal_history, failed_signals
+    # Build global SL-adaptation summary across ALL studied failed signals (active TF + MTF)
+    global_sl_adaptation = compute_sl_adaptation_profile(
+        failed_signals,
+        is_intraday=timeframe in ("1m", "5m", "15m", "30m", "1h"),
+    )
+    global_sl_adaptation["active_tf_sl_mult"] = active_adapt.get("adapted_sl_mult", global_sl_adaptation["adapted_sl_mult"])
+
+    return primary_sig, alternate_sig, all_signals, hit_tp_signals, top_hit_tp_signals, signals_by_date, signal_history, failed_signals, global_sl_adaptation
 
 
 def bollinger_calc(closes: List[float], period: int = 20, mult: float = 2.0) -> Dict[str, Optional[float]]:
@@ -2340,7 +2441,14 @@ def analyze_market(
         elif current_price < ema20_d and ema20_d < ema50_d:
             htf_bias = "BEARISH"
 
-    # Compute Deterministic Global Signals: Unlimited, Priority >=90% / >84% / Backtest >85%, Order Flow + Lifecycle + SL Fails!
+    # Analyze Institutional Volume Footprint Chart (Bid/Ask Delta, CVD, Absorption, Stacked Imbalances, Ladder)
+    footprint_data = analyze_footprint_chart(
+        candles=candles,
+        order_flow=order_flow,
+        current_price=current_price,
+    )
+
+    # Compute Deterministic Global Signals: Unlimited, Priority >=90% / >84% / Backtest >85%, Footprint + Order Flow + Adaptive SL Learner!
     (
         shared_signal,
         alternate_signal,
@@ -2350,6 +2458,7 @@ def analyze_market(
         signals_by_date,
         signal_history,
         failed_signals,
+        sl_adaptation,
     ) = compute_deterministic_shared_signal(
         symbol=symbol.upper(),
         timeframe=timeframe,
@@ -2362,6 +2471,7 @@ def analyze_market(
         mtf_candles=effective_mtf,
         mtf_trends=mtf_trends,
         order_flow=order_flow,
+        footprint=footprint_data,
     )
     official_plan = shared_signal["plan"]
     alternate_plan = alternate_signal["plan"] if alternate_signal else None
@@ -2459,6 +2569,8 @@ def analyze_market(
         "signal_history": signal_history,
         "failed_signals": failed_signals,
         "order_flow": order_flow or {"available": False},
+        "footprint": footprint_data,
+        "sl_adaptation": sl_adaptation,
         "unlimited_signals": True,
         "mtf_trends": mtf_trends,
         "trendline_context": trendline_ctx,
