@@ -488,6 +488,44 @@ def _simple_ema(values: List[float], period: int) -> Optional[float]:
     return e
 
 
+_FNG_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+
+
+async def fetch_crypto_fear_greed(session: aiohttp.ClientSession) -> Dict[str, Any]:
+    """
+    Fetches live official Crypto Fear & Greed Index (0-100) from Alternative.me API,
+    cached for 10 minutes with yesterday's comparison delta.
+    """
+    import time as _t
+    now_t = _t.time()
+    if _FNG_CACHE["data"] and (now_t - _FNG_CACHE["ts"] < 600.0):
+        return _FNG_CACHE["data"]
+
+    raw = await _get_json(session, "https://api.alternative.me/fng/?limit=2", timeout=8)
+    items = (raw or {}).get("data") or []
+    if items:
+        try:
+            cur_v = int(items[0]["value"])
+            prev_v = int(items[1]["value"]) if len(items) > 1 else cur_v
+            cls = str(items[0].get("value_classification") or "Neutral")
+            out = {
+                "available": True,
+                "value": max(0, min(100, cur_v)),
+                "prev_value": max(0, min(100, prev_v)),
+                "delta": cur_v - prev_v,
+                "label": cls.upper(),
+                "source": "Alternative.me Live",
+            }
+            _FNG_CACHE["ts"] = now_t
+            _FNG_CACHE["data"] = out
+            return out
+        except Exception:
+            pass
+    if _FNG_CACHE["data"]:
+        return _FNG_CACHE["data"]
+    return {"available": False}
+
+
 async def fetch_order_book_and_order_flow(
     session: aiohttp.ClientSession,
     symbol: str = "GOLD",

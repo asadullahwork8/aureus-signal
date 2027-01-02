@@ -137,19 +137,18 @@
         </div>
       </div>
 
-      <div class="live-gauge-box">
+      <div class="live-gauge-box" id="fearGreedBox">
         <div class="gauge-top">
-          <span class="gauge-title" id="gaugeTitle">LIVE PRICE POSITION (CHART FEED)</span>
-          <span class="gauge-distance mono" id="gaugeDistance">Calculating...</span>
+          <span class="gauge-title" id="fgTitle">FEAR &amp; GREED INDEX</span>
+          <span class="gauge-distance mono" id="fgBadge">-- / 100 · LOADING</span>
         </div>
-        <div class="gauge-track">
-          <div class="gauge-fill" id="gaugeFill" style="width: 50%"></div>
-          <div class="gauge-marker" id="gaugeMarker" style="left: 50%"></div>
+        <div class="fg-track">
+          <div class="fg-marker" id="fgMarker" style="left: 50%"></div>
         </div>
         <div class="gauge-labels mono">
-          <span class="text-green" id="gaugeS1">S1: --</span>
-          <span class="text-gold" id="gaugeNow">NOW: --</span>
-          <span class="text-red" id="gaugeR1">R1: --</span>
+          <span class="text-red">0 FEAR</span>
+          <span class="text-gold" id="fgSubNote">50 NEUTRAL</span>
+          <span class="text-green">100 GREED</span>
         </div>
       </div>
     </section>
@@ -576,8 +575,13 @@
                 <span class="lock-pill" id="signalLockPill">&#127760; PRIMARY SIGNAL (BT &gt;85% / &ge;90% PRIORITY)</span>
                 <span class="lock-meta mono" id="signalLockTime">--</span>
               </div>
-              <div style="display:flex; gap:5px; align-items:center;">
-                <span class="tag tag-cyan mono" id="signalQuotaMini">&#8734; UNLIMITED</span>
+              <div class="daily-cap-wrap" title="Daily Top-Quality Signal Limit (Quality over Quantity)">
+                <span class="tag tag-gold mono" id="signalQuotaMini">0 / 7 TODAY</span>
+                <div class="segmented small" id="dailyCapToggle">
+                  <button type="button" data-cap="5">5/d</button>
+                  <button type="button" data-cap="7" class="active">7/d</button>
+                  <button type="button" data-cap="10">10/d</button>
+                </div>
               </div>
             </div>
 

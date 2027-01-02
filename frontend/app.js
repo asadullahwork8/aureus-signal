@@ -21,7 +21,9 @@ function loadActiveView(wl) {
       const mode = raw.mode === "swing" ? "swing" : "intraday";
       const validTfs = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"];
       const timeframe = validTfs.includes(raw.timeframe) ? raw.timeframe : (mode === "intraday" ? "15m" : "4h");
-      return { asset, exchange, market, mode, timeframe };
+      const rawCap = Number(raw.dailyCap);
+      const dailyCap = [5, 7, 10].includes(rawCap) ? rawCap : 7;
+      return { asset, exchange, market, mode, timeframe, dailyCap };
     }
   } catch (_) {}
   const first = wl[0] || "GOLD";
@@ -31,6 +33,7 @@ function loadActiveView(wl) {
     market: "futures",
     mode: "intraday",
     timeframe: "15m",
+    dailyCap: 7,
   };
 }
 
@@ -42,6 +45,7 @@ function saveActiveView() {
       market: state.market,
       mode: state.mode,
       timeframe: state.timeframe,
+      dailyCap: state.dailyCap,
     }));
   } catch (_) {}
 }
@@ -55,6 +59,7 @@ const state = {
   market: _initView.market,
   mode: _initView.mode,
   timeframe: _initView.timeframe,
+  dailyCap: _initView.dailyCap, // 5, 7, or 10 top-quality signals/day (default 7)
   activeSignalTab: "primary", // "primary" | "alternate" | "all" | "hittps" | "bydate" | "trends"
   selectedSignalId: null,     // user-picked signal ID
   selectedDateIso: "ALL",     // "ALL" or specific machine local YYYY-MM-DD in "History / Date" view
@@ -423,42 +428,39 @@ function flashEl(el, newVal, prevVal) {
   setTimeout(() => el.classList.remove("flash-up", "flash-down"), 650);
 }
 
-function updateLiveGauge(livePrice) {
-  const a = state.data?.analysis;
-  if (!a || a.error || !livePrice) return;
-  const dec = a.price_decimals ?? 2;
-  const s1 = a.support_resistance?.supports?.[0]?.price;
-  const r1 = a.support_resistance?.resistances?.[0]?.price;
-  const plan = getSharedOfficialSignal(a)?.plan;
-  if (!s1 || !r1 || r1 <= s1) return;
+function renderFearGreedGauge(a) {
+  const fg = a?.fear_greed;
+  if (!fg) return;
+  const val = Math.max(0, Math.min(100, Number(fg.value ?? 50)));
+  const titleEl = document.getElementById("fgTitle");
+  const badgeEl = document.getElementById("fgBadge");
+  const markerEl = document.getElementById("fgMarker");
+  const subEl = document.getElementById("fgSubNote");
 
-  const pct = Math.max(0, Math.min(100, ((livePrice - s1) / (r1 - s1)) * 100));
-  document.getElementById("gaugeFill").style.width = `${pct.toFixed(1)}%`;
-  document.getElementById("gaugeMarker").style.left = `${pct.toFixed(1)}%`;
-  document.getElementById("gaugeS1").textContent = `S1: $${fmtPrice(s1, dec)}`;
-  document.getElementById("gaugeNow").textContent = `NOW: $${fmtPrice(livePrice, dec)}`;
-  document.getElementById("gaugeR1").textContent = `R1: $${fmtPrice(r1, dec)}`;
-
-  const distEl = document.getElementById("gaugeDistance");
-  if (plan && plan.entry_zone) {
-    const [zLow, zHigh] = plan.entry_zone;
-    if (livePrice >= zLow && livePrice <= zHigh) {
-      distEl.textContent = `IN ${plan.side} ENTRY ZONE!`;
-      distEl.style.color = plan.side === "SELL" ? "#ef4444" : "#10b981";
-    } else {
-      const target = plan.entry_mid;
-      const diff = target - livePrice;
-      const diffPct = (diff / livePrice) * 100;
-      const sign = diff >= 0 ? "+" : "";
-      distEl.textContent = `${sign}$${fmtPrice(diff, dec)} (${sign}${diffPct.toFixed(2)}%) to ${plan.side} Zone`;
-      distEl.style.color = "#f5b942";
-    }
-  } else {
-    const sig = getSharedOfficialSignal(a);
-    const scPct = sig?.setup_score ?? a.sniper?.gate?.confluence_score ?? 0;
-    distEl.textContent = `STANDBY (${scPct}% · Primary ≥85% / Alt 75–84%)`;
-    distEl.style.color = "#f5b942";
+  if (titleEl) titleEl.textContent = fg.title || "FEAR & GREED INDEX";
+  if (markerEl) markerEl.style.left = `${val}%`;
+  if (badgeEl) {
+    const delta = Number(fg.delta || 0);
+    const dStr = delta !== 0 ? ` (${delta > 0 ? "▲ +" : "▼ "}${delta})` : "";
+    badgeEl.textContent = `${val}/100 · ${fg.label || "NEUTRAL"}${dStr}`;
+    const colorMap = {
+      red: "#ef4444",
+      orange: "#f97316",
+      gold: "#f5b942",
+      green: "#22c55e",
+      emerald: "#10b981",
+    };
+    badgeEl.style.color = colorMap[fg.tone] || "#f5b942";
   }
+  if (subEl) {
+    subEl.textContent = fg.source || `${val}/100 · ${fg.label}`;
+    subEl.title = fg.note || "";
+  }
+}
+
+function updateLiveGauge() {
+  // Replaced Live Price Position gauge with Fear & Greed Index per user request
+  if (state.data?.analysis) renderFearGreedGauge(state.data.analysis);
 }
 
 function applyLivePriceToChartAndGauge(price, dec = 2) {
@@ -2185,13 +2187,20 @@ function renderSniperPanel(a) {
   const gate = sn.gate || {};
   const totalCount = Array.isArray(a.all_signals) ? a.all_signals.length : 0;
 
+  const dq = a.daily_quota || { cap: state.dailyCap || 7, used_today: totalCount };
+  const capVal = dq.cap || state.dailyCap || 7;
+  const usedToday = dq.used_today ?? 0;
+
   const qBadge = document.getElementById("dailyQuotaBadge");
   if (qBadge) {
-    qBadge.textContent = `∞ UNLIMITED (${totalCount} ACTIVE)`;
-    qBadge.className = "tag mono tag-cyan";
+    qBadge.textContent = `QUALITY CAP: ${usedToday}/${capVal} TODAY`;
+    qBadge.className = `tag mono ${usedToday >= capVal ? "tag-gold" : "tag-green"}`;
   }
   const qMini = document.getElementById("signalQuotaMini");
-  if (qMini) qMini.textContent = "∞ UNLIMITED";
+  if (qMini) {
+    qMini.textContent = `${usedToday} / ${capVal} TODAY`;
+    qMini.className = `tag mono ${usedToday >= capVal ? "tag-gold" : "tag-green"}`;
+  }
 
   const gBadge = document.getElementById("sniperGateBadge");
   if (gBadge) {
@@ -2458,6 +2467,7 @@ async function fetchDashboard(force = false) {
       market: state.market,
       mode: state.mode,
       timeframe: state.timeframe,
+      daily_cap: String(state.dailyCap || 7),
       force: force ? "1" : "0",
     });
     const res = await fetch(`/api/dashboard?${params.toString()}`);
@@ -2511,6 +2521,7 @@ async function fetchDashboard(force = false) {
     }
 
     renderIntradayStrip(a);
+    renderFearGreedGauge(a);
     renderKpis(payload);
     renderSniperPanel(a);
     renderPatternAndOutlook(a);
@@ -2645,6 +2656,19 @@ function bindEvents() {
       hasFittedCurrentView = false;
       saveActiveView();
       fetchDashboard();
+    });
+  });
+
+  document.querySelectorAll("#dailyCapToggle button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cap = Number(btn.dataset.cap);
+      if (![5, 7, 10].includes(cap)) return;
+      state.dailyCap = cap;
+      document.querySelectorAll("#dailyCapToggle button").forEach((b) => {
+        b.classList.toggle("active", Number(b.dataset.cap) === cap);
+      });
+      saveActiveView();
+      fetchDashboard(true);
     });
   });
 
@@ -2799,6 +2823,9 @@ function syncToolbarFromState() {
   });
   document.querySelectorAll("#tfToggle button").forEach((b) => {
     b.classList.toggle("active", b.dataset.value === state.timeframe);
+  });
+  document.querySelectorAll("#dailyCapToggle button").forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.cap) === (state.dailyCap || 7));
   });
 }
 

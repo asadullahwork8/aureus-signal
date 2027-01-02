@@ -1538,13 +1538,16 @@ def compute_deterministic_shared_signal(
     footprint: Optional[Dict[str, Any]] = None,
     bulkowski: Optional[Dict[str, Any]] = None,
     vela: Optional[Dict[str, Any]] = None,
+    max_daily_signals: int = 7,
 ):
     """
-    Deterministic Global Shared Signal Bundle (Footprint + Trendline + RSI + Order Book + Adaptive SL Learner):
-    - UNLIMITED daily signals (no 7/day cap!)
-    - Priority: Backtest Ratio > 85% (promoted to PRIMARY & top priority) -> >= 90% Elite -> > 84% Primary -> 75-84% Alternate
-    - Full Lifecycle History including FAILED (SL Hit) signals + exact Entry / TP1..TP4 / SL hit timestamps + Root Failure Reason!
+    Deterministic Global Shared Signal Bundle — QUALITY OVER QUANTITY (5 / 7 / 10 Top Signals / Day):
+    - Strictly capped to max_daily_signals (5, 7, or 10 — default 7) highest-value setups per day!
+    - Priority: PRIMARY >84% -> Backtest >85% -> Highest Backtest % -> CONFIRMATION+/CONTRARIAN+ -> Highest Score (>=90%)
+    - Deduplicates same-direction signals firing within 25 minutes across adjacent timeframes.
+    - Full Lifecycle History across all dates including FAILED (SL Hit) signals + Root Failure Reasons.
     """
+    daily_cap = max_daily_signals if max_daily_signals in (5, 7, 10) else 7
     live_gate_score = int((sniper_gate or {}).get("confluence_score", 0))
     missing_checks = [c["label"] for c in (sniper_gate or {}).get("checks", []) if not c.get("passed")]
     pat_name = (pattern_info or {}).get("name", "Market Structure")
@@ -1552,7 +1555,7 @@ def compute_deterministic_shared_signal(
     pat_neck = (pattern_info or {}).get("neckline")
 
     # 1. Scan Active Timeframe
-    tf_sigs, today_cnt, active_adapt = scan_timeframe_signals(
+    tf_sigs, _, active_adapt = scan_timeframe_signals(
         symbol=symbol,
         timeframe=timeframe,
         candles=candles,
@@ -1566,27 +1569,15 @@ def compute_deterministic_shared_signal(
         vela=vela,
     )
 
-    # 2. Scan Multi-Timeframes (5m, 15m, 30m, 1h, 4h, 1d) for Active, Hit-TP, FAILED (SL Hit), & Date-Wise History!
+    # 2. Scan Multi-Timeframes (5m, 15m, 30m, 1h, 4h, 1d) into a raw candidate pool
     trend_lookup = {item["tf"]: item for item in (mtf_trends or {}).get("items", [])}
-    active_signals_map: Dict[str, Dict[str, Any]] = {}
-    hit_tp_map: Dict[str, Dict[str, Any]] = {}
-    failed_map: Dict[str, Dict[str, Any]] = {}
-    date_pool_map: Dict[str, Dict[str, Any]] = {}
+    raw_pool_map: Dict[str, Dict[str, Any]] = {}
 
-    def _ingest_sigs(sigs_list: List[Dict[str, Any]], max_per_tier: int = 2):
-        act = [s for s in sigs_list if s["progress"]["status"] == "ACTIVE"]
-        act_p = [s for s in act if s["tier"] == "PRIMARY"]
-        act_a = [s for s in act if s["tier"] == "ALTERNATE"]
-        for pick in (act_p[-max_per_tier:] + act_a[-max_per_tier:]):
-            active_signals_map[pick["signal_id"]] = pick
+    def _collect_raw(sigs_list: List[Dict[str, Any]]):
         for s in sigs_list:
-            date_pool_map[s["signal_id"]] = s
-            if s.get("tp_hits_count", 0) >= 1:
-                hit_tp_map[s["signal_id"]] = s
-            if s.get("failed") or s["progress"]["status"] == "FAILED":
-                failed_map[s["signal_id"]] = s
+            raw_pool_map[s["signal_id"]] = s
 
-    _ingest_sigs(tf_sigs, max_per_tier=3)
+    _collect_raw(tf_sigs)
 
     scan_tfs = ["5m", "15m", "30m", "1h", "4h", "1d"]
     if mtf_candles:
@@ -1611,10 +1602,74 @@ def compute_deterministic_shared_signal(
                 bulkowski=bulkowski,
                 vela=vela,
             )
-            _ingest_sigs(m_sigs, max_per_tier=2)
+            _collect_raw(m_sigs)
+
+    # 3. QUALITY OVER QUANTITY FILTER: Keep ONLY the top `daily_cap` (5, 7, or 10) MOST VALUABLE signals per day!
+    tf_quality_rank = {"4h": 0, "1h": 1, "30m": 2, "15m": 3, "1d": 4, "5m": 5}
+
+    def _quality_value_key(s: Dict[str, Any]):
+        is_prim = 0 if s["tier"] == "PRIMARY" else 1
+        bt = float(s.get("backtest_ratio", 0.0))
+        bt_elite = 0 if bt > 85.0 else (1 if bt >= 75.0 else 2)
+        vm = s.get("vela_mode", "CONFIRMATION")
+        vm_rank = 0 if vm in ("CONFIRMATION+", "CONTRARIAN+") else 1
+        sc = int(s.get("setup_score", 0))
+        sc_tier = 0 if sc >= 90 else (1 if sc >= 85 else 2)
+        tf_r = tf_quality_rank.get(s.get("timeframe", "15m"), 6)
+        return (is_prim, bt_elite, vm_rank, sc_tier, -bt, -sc, tf_r, -s.get("given_ts", 0))
+
+    now_utc_d = datetime.datetime.now(datetime.timezone.utc).date()
+    yest_utc_d = now_utc_d - datetime.timedelta(days=1)
+    today_iso = now_utc_d.strftime("%Y-%m-%d")
+
+    raw_by_date: Dict[str, List[Dict[str, Any]]] = {}
+    for s in raw_pool_map.values():
+        d_iso = s.get("date_iso") or today_iso
+        raw_by_date.setdefault(d_iso, []).append(s)
+
+    date_pool_map: Dict[str, Dict[str, Any]] = {}
+    active_signals_map: Dict[str, Dict[str, Any]] = {}
+    hit_tp_map: Dict[str, Dict[str, Any]] = {}
+    failed_map: Dict[str, Dict[str, Any]] = {}
+    grouped_dates: Dict[str, List[Dict[str, Any]]] = {}
+
+    for d_iso, day_cands in raw_by_date.items():
+        ranked = sorted(day_cands, key=_quality_value_key)
+        selected_day: List[Dict[str, Any]] = []
+        for s in ranked:
+            if len(selected_day) >= daily_cap:
+                break
+            # Deduplicate same-direction cluster firing within 25 minutes across adjacent TFs
+            s_side = (s.get("plan") or {}).get("side")
+            s_ts = int(s.get("given_ts", 0))
+            is_dup = any(
+                (x.get("plan") or {}).get("side") == s_side and abs(int(x.get("given_ts", 0)) - s_ts) <= 1500
+                for x in selected_day
+            )
+            if is_dup:
+                continue
+            selected_day.append(s)
+
+        grouped_dates[d_iso] = selected_day
+        for s in selected_day:
+            date_pool_map[s["signal_id"]] = s
+            if s["progress"]["status"] == "ACTIVE":
+                active_signals_map[s["signal_id"]] = s
+            if s.get("tp_hits_count", 0) >= 1:
+                hit_tp_map[s["signal_id"]] = s
+            if s.get("failed") or s["progress"]["status"] == "FAILED":
+                failed_map[s["signal_id"]] = s
+
+    today_used = len(grouped_dates.get(today_iso, []))
+    daily_quota = {
+        "cap": daily_cap,
+        "used_today": today_used,
+        "remaining_today": max(0, daily_cap - today_used),
+        "allowed_caps": [5, 7, 10],
+        "quality_mode": f"TOP {daily_cap}/DAY QUALITY CAP",
+    }
 
     def _priority_sort_key(s: Dict[str, Any]):
-        # Priority: Active first -> Backtest > 85% TOP PRIORITY -> >= 90% -> > 84% -> 75-84% -> Highest BT -> Highest Score -> Newest
         st = s["progress"]["status"]
         st_rank = 0 if st == "ACTIVE" else (1 if st == "COMPLETED" else (2 if st == "BE_CLOSED" else 3))
         bt_top = 0 if s.get("backtest_ratio", 0.0) > 85.0 else 1
@@ -1630,9 +1685,10 @@ def compute_deterministic_shared_signal(
             -s.get("given_ts", 0),
         )
 
-    all_signals = sorted(active_signals_map.values(), key=_priority_sort_key)[:18]
+    # Cap active showcase to at most daily_cap top-quality setups (never flood with low-value signals!)
+    all_signals = sorted(active_signals_map.values(), key=_priority_sort_key)[:daily_cap]
 
-    # Full transparent Signal History across ALL available dates (NOT capped to 2 days / 36 items!)
+    # Full transparent Signal History across ALL available dates (each day capped to top `daily_cap` quality signals!)
     signal_history = sorted(
         date_pool_map.values(),
         key=lambda s: (-s.get("given_ts", 0), -s.get("setup_score", 0)),
@@ -1643,22 +1699,16 @@ def compute_deterministic_shared_signal(
         key=lambda s: (-s.get("given_ts", 0), -s.get("setup_score", 0)),
     )[:100]
 
-    # Group ALL qualifying signals (including Wins AND Failed SL-hit signals!) date-wise across ALL dates
-    now_utc_d = datetime.datetime.now(datetime.timezone.utc).date()
-    yest_utc_d = now_utc_d - datetime.timedelta(days=1)
-    grouped_dates: Dict[str, List[Dict[str, Any]]] = {}
-    for s in date_pool_map.values():
-        d_iso = s.get("date_iso") or now_utc_d.strftime("%Y-%m-%d")
-        grouped_dates.setdefault(d_iso, []).append(s)
-
     signals_by_date: List[Dict[str, Any]] = []
     for d_iso in sorted(grouped_dates.keys(), reverse=True):
         d_sigs = sorted(
             grouped_dates[d_iso],
             key=lambda s: (-s.get("given_ts", 0), -s.get("tp_hits_count", 0), -s.get("setup_score", 0)),
-        )[:40]
+        )[:daily_cap]
+        if not d_sigs:
+            continue
         short_lbl = d_sigs[0].get("date_short") or d_iso
-        if d_iso == now_utc_d.strftime("%Y-%m-%d"):
+        if d_iso == today_iso:
             d_label = f"Today ({short_lbl})"
         elif d_iso == yest_utc_d.strftime("%Y-%m-%d"):
             d_label = f"Yesterday ({short_lbl})"
@@ -1695,8 +1745,9 @@ def compute_deterministic_shared_signal(
     prim_all = [s for s in all_signals if s["tier"] == "PRIMARY"]
     if prim_all:
         primary_sig = dict(prim_all[0])
-        primary_sig["daily_count"] = today_cnt
-        primary_sig["unlimited_signals"] = True
+        primary_sig["daily_count"] = today_used
+        primary_sig["daily_cap"] = daily_cap
+        primary_sig["unlimited_signals"] = False
         primary_sig["shared_for_all_users"] = True
         primary_sig["watching_pattern"] = pat_name
         primary_sig["watching_direction"] = pat_dir
@@ -1710,7 +1761,7 @@ def compute_deterministic_shared_signal(
             "status": "NO_PRIMARY_BELOW_85",
             "signal_id": f"{symbol}-{timeframe.upper()}-STANDBY",
             "given_ts": int(datetime.datetime.now(datetime.timezone.utc).timestamp()),
-            "locked_at_utc": f"STANDBY · {live_gate_score}% (Priority ≥90% / Primary >84%)",
+            "locked_at_utc": f"STANDBY · {live_gate_score}% (Top {daily_cap}/Day Quality Gate)",
             "locked_timestamp": candles[-2]["time"] if len(candles) >= 2 else 0,
             "locked_price": None,
             "setup_score": live_gate_score,
@@ -1723,8 +1774,9 @@ def compute_deterministic_shared_signal(
             "plan": None,
             "progress": {"entryHit": False, "tp1Hit": False, "tp2Hit": False, "tp3Hit": False, "tp4Hit": False, "slHit": False, "failed": False, "status": "STANDBY"},
             "lifecycle": {},
-            "daily_count": today_cnt,
-            "unlimited_signals": True,
+            "daily_count": today_used,
+            "daily_cap": daily_cap,
+            "unlimited_signals": False,
             "shared_for_all_users": True,
         }
 
@@ -1732,8 +1784,9 @@ def compute_deterministic_shared_signal(
     alt_all = [s for s in all_signals if s["tier"] == "ALTERNATE"]
     if alt_all:
         alternate_sig = dict(alt_all[0])
-        alternate_sig["daily_count"] = today_cnt
-        alternate_sig["unlimited_signals"] = True
+        alternate_sig["daily_count"] = today_used
+        alternate_sig["daily_cap"] = daily_cap
+        alternate_sig["unlimited_signals"] = False
         alternate_sig["shared_for_all_users"] = True
     else:
         alternate_sig = None
@@ -1745,7 +1798,7 @@ def compute_deterministic_shared_signal(
     )
     global_sl_adaptation["active_tf_sl_mult"] = active_adapt.get("adapted_sl_mult", global_sl_adaptation["adapted_sl_mult"])
 
-    return primary_sig, alternate_sig, all_signals, hit_tp_signals, top_hit_tp_signals, signals_by_date, signal_history, failed_signals, global_sl_adaptation
+    return primary_sig, alternate_sig, all_signals, hit_tp_signals, top_hit_tp_signals, signals_by_date, signal_history, failed_signals, global_sl_adaptation, daily_quota
 
 
 def bollinger_calc(closes: List[float], period: int = 20, mult: float = 2.0) -> Dict[str, Optional[float]]:
@@ -2105,6 +2158,88 @@ def _finalize_sr_zones(
     return {"resistances": resistances, "supports": supports}
 
 
+def compute_fear_greed_index(
+    symbol: str,
+    is_gold: bool,
+    crypto_fng: Optional[Dict[str, Any]],
+    rsi_val: Optional[float],
+    daily_rsi: Optional[float],
+    candles: List[Dict[str, Any]],
+    tickers: Dict[str, Any],
+    macro: Dict[str, Any],
+    news: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Computes a live 0-100 Fear & Greed Index tailored to the selected asset:
+    - Crypto assets (BTCUSDT, ETCUSDT, etc.): Live Alternative.me Crypto Fear & Greed Index
+      enriched with the coin's own RSI/24h momentum context (with local fallback if API unavailable).
+    - GOLD (XAU/USD): Live Gold Fear & Greed Index derived from Gold RSI(14), 30D range position,
+      news sentiment, and DXY/US10Y macro tailwinds.
+    """
+    def _classify(v: int) -> Tuple[str, str]:
+        if v <= 24:
+            return "EXTREME FEAR", "red"
+        if v <= 44:
+            return "FEAR", "orange"
+        if v <= 55:
+            return "NEUTRAL", "gold"
+        if v <= 74:
+            return "GREED", "green"
+        return "EXTREME GREED", "emerald"
+
+    if not is_gold:
+        b_t = (tickers or {}).get("binance_futures") or (tickers or {}).get("binance_spot") or (tickers or {}).get("bybit_futures") or {}
+        chg24 = float(b_t.get("change24h_pct") or 0.0)
+        if crypto_fng and crypto_fng.get("available"):
+            val = int(crypto_fng["value"])
+            lbl, tone = _classify(val)
+            delta = int(crypto_fng.get("delta") or 0)
+            return {
+                "value": val,
+                "label": lbl,
+                "tone": tone,
+                "delta": delta,
+                "title": f"{symbol.upper()} · CRYPTO FEAR & GREED INDEX",
+                "source": crypto_fng.get("source", "Alternative.me Live"),
+                "note": f"Market F&G: {val}/100 ({lbl}) · {symbol.upper()} 24h: {chg24:+.2f}% · RSI: {rsi_val if rsi_val is not None else '--'}",
+            }
+        r_comp = float(daily_rsi or rsi_val or 50.0)
+        chg_comp = max(0.0, min(100.0, 50.0 + chg24 * 5.0))
+        ns_comp = max(0.0, min(100.0, 50.0 + float((news or {}).get("sentiment_score") or 0.0) * 0.5))
+        val = int(round(max(0.0, min(100.0, r_comp * 0.50 + chg_comp * 0.30 + ns_comp * 0.20))))
+        lbl, tone = _classify(val)
+        return {
+            "value": val,
+            "label": lbl,
+            "tone": tone,
+            "delta": 0,
+            "title": f"{symbol.upper()} FEAR & GREED INDEX",
+            "source": "Live Momentum & Sentiment",
+            "note": f"{symbol.upper()} Sentiment: {val}/100 ({lbl}) · 24h: {chg24:+.2f}%",
+        }
+
+    r_comp = float(daily_rsi or rsi_val or 50.0)
+    gf = (macro or {}).get("gold_fiat") or {}
+    cur_p = candles[-1]["close"] if candles else (gf.get("price") or 0.0)
+    hi30 = gf.get("high_30d") or (max(c["high"] for c in candles[-60:]) if candles else cur_p)
+    lo30 = gf.get("low_30d") or (min(c["low"] for c in candles[-60:]) if candles else cur_p)
+    rng_pct = ((cur_p - lo30) / max(hi30 - lo30, 1e-6)) * 100.0 if hi30 > lo30 else 50.0
+    rng_pct = max(0.0, min(100.0, rng_pct))
+    macro_comp = max(0.0, min(100.0, 50.0 + float((macro or {}).get("macro_score") or 0.0) * 0.45))
+    news_comp = max(0.0, min(100.0, 50.0 + float((news or {}).get("sentiment_score") or 0.0) * 0.45))
+    val = int(round(max(0.0, min(100.0, r_comp * 0.38 + rng_pct * 0.30 + macro_comp * 0.17 + news_comp * 0.15))))
+    lbl, tone = _classify(val)
+    return {
+        "value": val,
+        "label": lbl,
+        "tone": tone,
+        "delta": 0,
+        "title": "GOLD FEAR & GREED INDEX (XAU/USD)",
+        "source": "Gold RSI · Range · DXY · News",
+        "note": f"Gold Sentiment: {val}/100 ({lbl}) · 30D Pos: {rng_pct:.0f}% · RSI: {rsi_val if rsi_val is not None else '--'}",
+    }
+
+
 def analyze_market(
     symbol: str,
     exchange: str,
@@ -2119,6 +2254,8 @@ def analyze_market(
     anchor_1h_candles: Optional[List[Dict[str, Any]]] = None,
     mtf_candles: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     order_flow: Optional[Dict[str, Any]] = None,
+    crypto_fng: Optional[Dict[str, Any]] = None,
+    daily_cap: int = 7,
 ) -> Dict[str, Any]:
     if not candles:
         return {"error": f"No candle data available for {symbol} on {exchange} ({market})."}
@@ -2730,7 +2867,20 @@ def analyze_market(
         "vela": {k: v for k, v in vela_data.items() if k != "smart_trail_series"},
     }
 
-    # Compute Deterministic Global Signals: Unlimited, Priority >=90% / >84% / Backtest >85%, Nison + Bulkowski + Vela + Footprint + Adaptive SL!
+    # Compute Live Asset-Specific Fear & Greed Index (0-100)
+    fear_greed = compute_fear_greed_index(
+        symbol=symbol.upper(),
+        is_gold=is_gold,
+        crypto_fng=crypto_fng,
+        rsi_val=rsi_val,
+        daily_rsi=rsi_d,
+        candles=candles,
+        tickers=tickers,
+        macro=macro,
+        news=news,
+    )
+
+    # Compute Deterministic Global Signals: Quality-Capped (5 / 7 / 10 Top Signals / Day — Focus on Quality!)
     (
         shared_signal,
         alternate_signal,
@@ -2741,6 +2891,7 @@ def analyze_market(
         signal_history,
         failed_signals,
         sl_adaptation,
+        daily_quota,
     ) = compute_deterministic_shared_signal(
         symbol=symbol.upper(),
         timeframe=timeframe,
@@ -2756,6 +2907,7 @@ def analyze_market(
         footprint=footprint_data,
         bulkowski=bulkowski_data,
         vela=vela_data,
+        max_daily_signals=daily_cap,
     )
     official_plan = shared_signal["plan"]
     alternate_plan = alternate_signal["plan"] if alternate_signal else None
@@ -2856,7 +3008,9 @@ def analyze_market(
         "footprint": footprint_data,
         "sl_adaptation": sl_adaptation,
         "institutional_study": institutional_study,
-        "unlimited_signals": True,
+        "fear_greed": fear_greed,
+        "daily_quota": daily_quota,
+        "unlimited_signals": False,
         "mtf_trends": mtf_trends,
         "trendline_context": trendline_ctx,
         "patterns": pattern_data,

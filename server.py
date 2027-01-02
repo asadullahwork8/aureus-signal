@@ -16,6 +16,7 @@ import aiohttp
 from backend.market_data import (
     fetch_binance_candles,
     fetch_bybit_candles,
+    fetch_crypto_fear_greed,
     fetch_exchange_tickers,
     fetch_live_spot_gold,
     fetch_macro_snapshot,
@@ -72,6 +73,7 @@ async def build_dashboard_payload(
     timeframe: str = "15m",
     mode: str = "intraday",
     force: bool = False,
+    daily_cap: int = 7,
 ) -> Dict[str, Any]:
     asset = asset.upper().strip() or "GOLD"
     exchange = exchange.lower().strip() or ("spot_xau" if asset == "GOLD" else "binance")
@@ -80,8 +82,9 @@ async def build_dashboard_payload(
     market = market.lower().strip() or "futures"
     mode = "swing" if str(mode).lower().strip() == "swing" else "intraday"
     timeframe = timeframe.lower().strip() or ("15m" if mode == "intraday" else "4h")
+    daily_cap = daily_cap if daily_cap in (5, 7, 10) else 7
 
-    cache_key = f"dash:{asset}:{exchange}:{market}:{timeframe}:{mode}"
+    cache_key = f"dash:{asset}:{exchange}:{market}:{timeframe}:{mode}:cap{daily_cap}"
     if not force:
         cached = cache_get(cache_key, ttl=15.0 if mode == "intraday" else 20.0)
         if cached:
@@ -138,15 +141,21 @@ async def build_dashboard_payload(
     mtf_needed = ["5m", "15m", "30m", "1h", "4h", "1d"]
     unique_tfs = list(dict.fromkeys([timeframe] + mtf_needed))
 
+    async def get_fng():
+        if is_gold_req:
+            return {"available": False}
+        return await fetch_crypto_fear_greed(session)
+
     tf_results = await asyncio.gather(
         *[get_candles(tf, spot_gold_live) for tf in unique_tfs],
         fetch_exchange_tickers(session, asset),
         get_macro(),
         get_news(),
         fetch_order_book_and_order_flow(session, asset, exchange, market, spot_gold=spot_gold_live),
+        get_fng(),
     )
     tf_map = dict(zip(unique_tfs, tf_results[:len(unique_tfs)]))
-    tickers, macro, news, order_flow = tf_results[len(unique_tfs):]
+    tickers, macro, news, order_flow, crypto_fng = tf_results[len(unique_tfs):]
 
     candles = tf_map.get(timeframe) or []
     anchor_1h_candles = tf_map.get("1h") or candles
@@ -170,6 +179,8 @@ async def build_dashboard_payload(
         news=news,
         mtf_candles=mtf_candles,
         order_flow=order_flow,
+        crypto_fng=crypto_fng,
+        daily_cap=daily_cap,
     )
 
     # Strip bulky raw daily candles from macro response

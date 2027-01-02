@@ -2685,6 +2685,42 @@ select:focus, input:focus {
   padding-right: 4px;
 }
 
+/* FEAR & GREED INDEX GAUGE + DAILY QUALITY CAP CONTROLS */
+.fg-track {
+  position: relative;
+  height: 11px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #dc2626 0%, #f97316 28%, #eab308 50%, #22c55e 76%, #10b981 100%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  margin: 4px 0 3px;
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+
+.fg-marker {
+  position: absolute;
+  top: -4px;
+  width: 6px;
+  height: 19px;
+  border-radius: 3px;
+  background: #ffffff;
+  border: 1.5px solid #0b111d;
+  box-shadow: 0 0 10px rgba(255, 255, 255, 0.9), 0 0 4px rgba(0, 0, 0, 0.9);
+  transform: translateX(-50%);
+  transition: left 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.daily-cap-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.daily-cap-wrap .segmented.small button {
+  padding: 2px 7px;
+  font-size: 10px;
+}
+
 /* FOOTER */
 .footer {
   display: flex;
