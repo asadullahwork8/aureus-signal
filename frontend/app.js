@@ -451,33 +451,83 @@ function flashEl(el, newVal, prevVal) {
   setTimeout(() => el.classList.remove("flash-up", "flash-down"), 650);
 }
 
+let fgTicksBuilt = false;
+
+function buildFearGreedSpeedoTicks() {
+  if (fgTicksBuilt) return;
+  const g = document.getElementById("fgTicksGroup");
+  if (!g) return;
+  fgTicksBuilt = true;
+  const cx = 120, cy = 114;
+  let svgHtml = "";
+  for (let v = 0; v <= 100; v += 5) {
+    const rad = ((180 - (v / 100) * 180) * Math.PI) / 180;
+    const isMajor = v % 25 === 0;
+    const rOuter = 71.5;
+    const rInner = isMajor ? 63.0 : 66.8;
+    const x1 = (cx + rInner * Math.cos(rad)).toFixed(1);
+    const y1 = (cy - rInner * Math.sin(rad)).toFixed(1);
+    const x2 = (cx + rOuter * Math.cos(rad)).toFixed(1);
+    const y2 = (cy - rOuter * Math.sin(rad)).toFixed(1);
+    svgHtml += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${isMajor ? "rgba(226,232,240,0.82)" : "rgba(148,163,184,0.34)"}" stroke-width="${isMajor ? "1.6" : "0.9"}" stroke-linecap="round" />`;
+    if (isMajor) {
+      const rTxt = 52.5;
+      const tx = (cx + rTxt * Math.cos(rad)).toFixed(1);
+      const ty = (cy - rTxt * Math.sin(rad) + (v === 0 || v === 100 ? -2 : 3.5)).toFixed(1);
+      svgHtml += `<text x="${tx}" y="${ty}" text-anchor="middle" fill="#94a3b8" font-family="JetBrains Mono, monospace" font-size="8.5" font-weight="700">${v}</text>`;
+    }
+  }
+  g.innerHTML = svgHtml;
+}
+
 function renderFearGreedGauge(a) {
+  buildFearGreedSpeedoTicks();
   const fg = a?.fear_greed;
   if (!fg) return;
   const val = Math.max(0, Math.min(100, Number(fg.value ?? 50)));
+  const boxEl = document.getElementById("fearGreedBox");
   const titleEl = document.getElementById("fgTitle");
+  const scoreEl = document.getElementById("fgScoreNum");
   const badgeEl = document.getElementById("fgBadge");
-  const markerEl = document.getElementById("fgMarker");
+  const needleEl = document.getElementById("fgNeedleGroup");
   const subEl = document.getElementById("fgSubNote");
+  const deltaEl = document.getElementById("fgDeltaLine");
+
+  const palette = {
+    red:     { accent: "#ef4444", glow: "rgba(239, 68, 68, 0.28)" },
+    orange:  { accent: "#f97316", glow: "rgba(249, 115, 22, 0.26)" },
+    gold:    { accent: "#f5b942", glow: "rgba(245, 185, 66, 0.26)" },
+    green:   { accent: "#22c55e", glow: "rgba(34, 197, 94, 0.26)" },
+    emerald: { accent: "#10b981", glow: "rgba(16, 185, 129, 0.30)" },
+  };
+  const pal = palette[fg.tone] || palette.gold;
+
+  if (boxEl) {
+    boxEl.style.setProperty("--fg-accent", pal.accent);
+    boxEl.style.setProperty("--fg-glow", pal.glow);
+    boxEl.querySelectorAll(".fg-seg").forEach((seg) => {
+      seg.classList.toggle("active-zone", seg.dataset.zone === fg.tone);
+    });
+  }
 
   if (titleEl) titleEl.textContent = fg.title || "FEAR & GREED INDEX";
-  if (markerEl) markerEl.style.left = `${val}%`;
-  if (badgeEl) {
-    const delta = Number(fg.delta || 0);
-    const dStr = delta !== 0 ? ` (${delta > 0 ? "▲ +" : "▼ "}${delta})` : "";
-    badgeEl.textContent = `${val}/100 · ${fg.label || "NEUTRAL"}${dStr}`;
-    const colorMap = {
-      red: "#ef4444",
-      orange: "#f97316",
-      gold: "#f5b942",
-      green: "#22c55e",
-      emerald: "#10b981",
-    };
-    badgeEl.style.color = colorMap[fg.tone] || "#f5b942";
+  if (scoreEl) scoreEl.textContent = String(val);
+  if (badgeEl) badgeEl.textContent = fg.label || "NEUTRAL";
+  if (needleEl) {
+    const angle = -90 + (val / 100) * 180;
+    needleEl.style.transform = `rotate(${angle.toFixed(1)}deg)`;
   }
   if (subEl) {
-    subEl.textContent = fg.source || `${val}/100 · ${fg.label}`;
+    subEl.textContent = fg.source || "LIVE INDEX";
     subEl.title = fg.note || "";
+  }
+  if (deltaEl) {
+    const delta = Number(fg.delta || 0);
+    if (delta !== 0) {
+      deltaEl.innerHTML = `24h Shift: <strong class="${delta > 0 ? "text-green" : "text-red"}">${delta > 0 ? "▲ +" : "▼ "}${delta} pts</strong>`;
+    } else {
+      deltaEl.textContent = fg.note ? fg.note.split("·").slice(1, 2).join("").trim() || "Live Sentiment" : "Live Sentiment";
+    }
   }
 }
 

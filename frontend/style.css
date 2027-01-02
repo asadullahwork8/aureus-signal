@@ -2685,28 +2685,125 @@ select:focus, input:focus {
   padding-right: 4px;
 }
 
-/* FEAR & GREED INDEX GAUGE + DAILY QUALITY CAP CONTROLS */
-.fg-track {
+/* PREMIUM CHRONOGRAPH FEAR & GREED SPEEDOMETER + DAILY QUALITY CAP */
+.fg-speedo-card {
+  --fg-accent: #f5b942;
+  --fg-glow: rgba(245, 185, 66, 0.22);
   position: relative;
-  height: 11px;
-  border-radius: 999px;
-  background: linear-gradient(90deg, #dc2626 0%, #f97316 28%, #eab308 50%, #22c55e 76%, #10b981 100%);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  margin: 4px 0 3px;
-  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 10px 6px 14px;
+  background: radial-gradient(120% 95% at 35% 95%, var(--fg-glow) 0%, rgba(11, 17, 29, 0.65) 68%, transparent 100%);
+  border-radius: 10px;
+  transition: background 0.4s ease;
 }
 
-.fg-marker {
-  position: absolute;
-  top: -4px;
-  width: 6px;
-  height: 19px;
-  border-radius: 3px;
-  background: #ffffff;
-  border: 1.5px solid #0b111d;
-  box-shadow: 0 0 10px rgba(255, 255, 255, 0.9), 0 0 4px rgba(0, 0, 0, 0.9);
-  transform: translateX(-50%);
-  transition: left 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+.fg-speedo-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fg-source-pill {
+  font-size: 9px;
+  font-weight: 700;
+  color: #94a3b8;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  padding: 1.5px 6px;
+  border-radius: 99px;
+  white-space: nowrap;
+}
+
+.fg-speedo-body {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.fg-dial-wrap {
+  width: 176px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.fg-dial-svg {
+  width: 176px;
+  height: 98px;
+  overflow: visible;
+  display: block;
+}
+
+.fg-seg {
+  opacity: 0.42;
+  transition: opacity 0.35s ease, stroke-width 0.35s ease;
+}
+
+.fg-seg.active-zone {
+  opacity: 1;
+  stroke-width: 13.5;
+}
+
+.fg-needle-group {
+  transform-origin: 120px 114px;
+  transition: transform 0.9s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.fg-readout-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 4px;
+  min-width: 96px;
+  flex: 1;
+}
+
+.fg-score-row {
+  display: flex;
+  align-items: baseline;
+  gap: 2px;
+  line-height: 1;
+}
+
+.fg-score-num {
+  font-size: 27px;
+  font-weight: 800;
+  letter-spacing: -0.8px;
+  color: var(--fg-accent);
+  text-shadow: 0 0 16px var(--fg-glow);
+  transition: color 0.3s ease;
+}
+
+.fg-score-den {
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748b;
+}
+
+.fg-status-pill {
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.55px;
+  padding: 2.5px 7px;
+  border-radius: 5px;
+  color: var(--fg-accent);
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid var(--fg-accent);
+  box-shadow: 0 0 10px var(--fg-glow);
+  white-space: nowrap;
+}
+
+.fg-delta-line {
+  font-size: 9.5px;
+  color: #94a3b8;
+  text-align: right;
+  white-space: nowrap;
 }
 
 .daily-cap-wrap {
