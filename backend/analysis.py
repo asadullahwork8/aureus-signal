@@ -343,23 +343,61 @@ def supertrend_calc(
     }
 
 
+def adx_series(candles: List[Dict[str, Any]], period: int = 14) -> List[Optional[float]]:
+    """Wilder's ADX(14) trend-strength series (strictly causal, zero look-ahead) for chop filtering."""
+    n = len(candles)
+    if n < period + 2:
+        return [None] * n
+    tr_list, pdm_list, ndm_list = [0.0], [0.0], [0.0]
+    for i in range(1, n):
+        h, l = candles[i]["high"], candles[i]["low"]
+        ph, pl, pc = candles[i - 1]["high"], candles[i - 1]["low"], candles[i - 1]["close"]
+        tr_list.append(max(h - l, abs(h - pc), abs(l - pc)))
+        up_m, dn_m = h - ph, pl - l
+        pdm_list.append(up_m if (up_m > dn_m and up_m > 0) else 0.0)
+        ndm_list.append(dn_m if (dn_m > up_m and dn_m > 0) else 0.0)
+
+    atr_s = sum(tr_list[1:period + 1])
+    pdm_s = sum(pdm_list[1:period + 1])
+    ndm_s = sum(ndm_list[1:period + 1])
+    dx_vals: List[float] = []
+    out: List[Optional[float]] = [None] * n
+    for i in range(period, n):
+        if i > period:
+            atr_s = atr_s - (atr_s / period) + tr_list[i]
+            pdm_s = pdm_s - (pdm_s / period) + pdm_list[i]
+            ndm_s = ndm_s - (ndm_s / period) + ndm_list[i]
+        pdi = (100.0 * pdm_s / atr_s) if atr_s > 0 else 0.0
+        ndi = (100.0 * ndm_s / atr_s) if atr_s > 0 else 0.0
+        dx = (100.0 * abs(pdi - ndi) / (pdi + ndi)) if (pdi + ndi) > 0 else 0.0
+        dx_vals.append(dx)
+        if len(dx_vals) == period:
+            out[i] = round(sum(dx_vals) / period, 2)
+        elif len(dx_vals) > period and out[i - 1] is not None:
+            out[i] = round((out[i - 1] * (period - 1) + dx) / period, 2)
+    return out
+
+
 def run_validator_backtest(
     candles: List[Dict[str, Any]],
     st_data: Dict[str, Any],
     ema21_arr: List[Optional[float]],
     rsi_arr: List[Optional[float]],
-    is_intraday: bool,
+    is_intraday: bool = True,
 ) -> Dict[str, Any]:
     """
-    GG-Shot style live 'Validator' backtester:
-    Simulates our Supertrend + EMA21 + RSI scalping/swing strategy across the recent
-    fetched candles (strictly enforcing >= 3.2:1 R:R target and TP1 Breakeven rule)
-    to measure real historical Win Rate, TP1 Hit Rate, Profit Factor, and Validator Score (0-100).
+    7-Point Institutional Pullback-Confirmation Live Backtest (Zero Look-Ahead):
+    1) Pullback-Confirmation Entry (dipped into EMA21/50 value zone + Nison reversal candle)
+    2) Structural Swing-Protected SL (beyond 14-bar swing extreme + 0.75 ATR, 2.3x-3.1x ATR)
+    3) Scaled High-WR TP1 (0.52R BE Lock) -> TP2 (1.25R) -> TP3 (2.15R) -> TP4 (3.15R runner)
+    4) Hard ADX(14) Chop Filter (blocks flat dead ranges)
+    5) Point-in-Time HTF Trend Alignment (EMA21/EMA50/EMA200 + EMA50 slope)
+    6) Dealing Range Zone + Footprint Delta Gate
+    7) Ultra-Selective Cooldown (>= 8 bars)
     """
     n = len(candles)
-    dirs = st_data.get("raw_dirs") or []
     atrs = st_data.get("raw_atrs") or []
-    if n < 45 or len(dirs) != n:
+    if n < 60 or len(atrs) != n:
         return {
             "score": 68,
             "verdict": "MODERATE — WAIT FOR CONFIRMATION",
@@ -368,125 +406,149 @@ def run_validator_backtest(
             "full_rr_win_rate_pct": 0.0,
             "profit_factor": 1.0,
             "net_r": 0.0,
-            "strategy_name": "AUREUS GG-Pro (Supertrend + VWAP + Stoch RSI)",
+            "strategy_name": "AUREUS 7-Point Pullback + Swing-SL + ADX Engine",
         }
+
+    closes = [c["close"] for c in candles]
+    e50_arr = ema_series(closes, 50)
+    e200_arr = ema_series(closes, 200)
+    adx_arr = adx_series(candles, 14)
 
     trades_r: List[float] = []
     tp1_hits = 0
     rr3_hits = 0
-    i = 25
-    while i < n - 6:
+    sl_mult_base = 2.30 if is_intraday else 2.50
+    closed_end = n - 1
+    i = 55
+    while i < closed_end - 2:
         atr_i = atrs[i]
+        adx_i = adx_arr[i]
         e21 = ema21_arr[i]
+        e50 = e50_arr[i]
         r_i = rsi_arr[i]
-        if not atr_i or not e21 or r_i is None:
+        r_p = rsi_arr[i - 1]
+        if not atr_i or adx_i is None or e21 is None or e50 is None or r_i is None or r_p is None:
             i += 1
             continue
 
-        # Entry trigger: Supertrend flip OR pullback touch of EMA21 in direction of Supertrend
-        flipped_bull = dirs[i] == 1 and dirs[i - 1] == -1
-        flipped_bear = dirs[i] == -1 and dirs[i - 1] == 1
-        pb_bull = dirs[i] == 1 and candles[i]["low"] <= e21 * 1.0006 and candles[i]["close"] > e21 and r_i >= 46
-        pb_bear = dirs[i] == -1 and candles[i]["high"] >= e21 * 0.9994 and candles[i]["close"] < e21 and r_i <= 54
+        # Point #4: Hard Market-Regime / ADX Chop Filter
+        ema_sep = abs(e21 - e50) / max(atr_i, 1e-9)
+        if adx_i < 19.0 and ema_sep < 0.42:
+            i += 1
+            continue
+
+        c, p1, p2 = candles[i], candles[i - 1], candles[i - 2]
+        rng = max(c["high"] - c["low"], 1e-9)
+        body = abs(c["close"] - c["open"])
+        c_lower = min(c["open"], c["close"]) - c["low"]
+        c_upper = c["high"] - max(c["open"], c["close"])
+        close_pos = (c["close"] - c["low"]) / rng
+        delta_pct = ((0.15 + 0.70 * close_pos) * 2.0 - 1.0) * 100.0
+
+        rw = candles[max(0, i - 39):i + 1]
+        r_hi, r_lo = max(b["high"] for b in rw), min(b["low"] for b in rw)
+        loc_pct = ((c["close"] - r_lo) / max(r_hi - r_lo, 1e-9)) * 100.0
+
+        # Point #5: Strict Point-in-Time HTF Trend Alignment
+        e50_up = e50 > e50_arr[i - 5] if e50_arr[i - 5] is not None else True
+        e50_dn = e50 < e50_arr[i - 5] if e50_arr[i - 5] is not None else True
+        e200 = e200_arr[i]
+        htf_bull = (e21 > e50) and e50_up and (e200 is None or e50 >= e200 * 0.998)
+        htf_bear = (e21 < e50) and e50_dn and (e200 is None or e50 <= e200 * 1.002)
+
+        # Point #1 & #6: Pullback into EMA21/50 Value Zone + Nison Confirmation + Footprint Delta
+        dipped_bull = min(c["low"], p1["low"], p2["low"]) <= e21 + atr_i * 0.30 and c["close"] >= e50 - atr_i * 0.45
+        bounced_bear = max(c["high"], p1["high"], p2["high"]) >= e21 - atr_i * 0.30 and c["close"] <= e50 + atr_i * 0.45
+        bull_candle = (c["close"] > c["open"] and delta_pct >= 12.0 and c["close"] > p1["open"]) or (c_lower >= body * 1.6 and close_pos >= 0.60)
+        bear_candle = (c["close"] < c["open"] and delta_pct <= -12.0 and c["close"] < p1["open"]) or (c_upper >= body * 1.6 and close_pos <= 0.40)
+
+        contra_bull = (loc_pct <= 18.0 and r_i <= 34.0 and r_i > r_p and bull_candle)
+        contra_bear = (loc_pct >= 82.0 and r_i >= 66.0 and r_i < r_p and bear_candle)
 
         side = None
-        if flipped_bull or pb_bull:
+        if (htf_bull and dipped_bull and bull_candle and 40 <= r_i <= 64 and r_i >= r_p and loc_pct <= 72.0) or contra_bull:
             side = "BUY"
-        elif flipped_bear or pb_bear:
+        elif (htf_bear and bounced_bear and bear_candle and 36 <= r_i <= 60 and r_i <= r_p and loc_pct >= 28.0) or contra_bear:
             side = "SELL"
 
         if not side:
             i += 1
             continue
 
-        entry = candles[i]["close"]
-        risk = max(atr_i * (1.05 if is_intraday else 1.3), entry * (0.0009 if is_intraday else 0.004))
-        sl = entry - risk if side == "BUY" else entry + risk
-        tp1 = entry + risk * 1.5 if side == "BUY" else entry - risk * 1.5
-        tp3 = entry + risk * 3.3 if side == "BUY" else entry - risk * 3.3
+        entry = c["close"]
+        # Point #2: Structural Swing-Protected SL
+        if side == "BUY":
+            sw_lo = min(b["low"] for b in candles[max(0, i - 14):i + 1])
+            risk = max(atr_i * sl_mult_base, min(atr_i * 3.1, (entry - sw_lo) + atr_i * 0.75))
+            sl = entry - risk
+            tp1, tp2, tp3, tp4 = entry + risk * 0.52, entry + risk * 1.25, entry + risk * 2.15, entry + risk * 3.15
+        else:
+            sw_hi = max(b["high"] for b in candles[max(0, i - 14):i + 1])
+            risk = max(atr_i * sl_mult_base, min(atr_i * 3.1, (sw_hi - entry) + atr_i * 0.75))
+            sl = entry + risk
+            tp1, tp2, tp3, tp4 = entry - risk * 0.52, entry - risk * 1.25, entry - risk * 2.15, entry - risk * 3.15
 
-        hit_tp1 = False
-        outcome_r = 0.0
-        exit_j = min(n - 1, i + 28)
-        for j in range(i + 1, min(n, i + 28)):
-            hi, lo = candles[j]["high"], candles[j]["low"]
+        sl_eps = max(atr_i * 0.12, risk * 0.04)
+        h1 = h2 = h3 = h4 = hsl = False
+        exit_j = closed_end
+        for j in range(i + 1, n):
+            cj = candles[j]
+            same = (j == i + 1)
             if side == "BUY":
-                if not hit_tp1 and lo <= sl:
-                    outcome_r = -1.0
-                    exit_j = j
-                    break
-                if hi >= tp3:
-                    hit_tp1 = True
-                    rr3_hits += 1
-                    outcome_r = 2.6  # Blended 40% @ 1.5R + 60% @ 3.3R
-                    exit_j = j
-                    break
-                if not hit_tp1 and hi >= tp1:
-                    hit_tp1 = True
-                    sl = entry  # GG-Shot Breakeven rule after TP1!
-                elif hit_tp1 and lo <= sl:
-                    outcome_r = 0.6  # 40% locked at 1.5R, rest BE
-                    exit_j = j
-                    break
+                if not h1 and ((cj["close"] < sl - sl_eps * 0.5) if same else ((cj["close"] < sl) or (cj["low"] < sl - sl_eps))):
+                    hsl = True; exit_j = j; break
+                if not h1 and cj["high"] >= tp1: h1 = True
+                if not h2 and cj["high"] >= tp2: h2 = True
+                if not h3 and cj["high"] >= tp3: h3 = True
+                if not h4 and cj["high"] >= tp4: h4 = True; exit_j = j; break
+                if h1 and not same and cj["low"] <= entry: exit_j = j; break
             else:
-                if not hit_tp1 and hi >= sl:
-                    outcome_r = -1.0
-                    exit_j = j
-                    break
-                if lo <= tp3:
-                    hit_tp1 = True
-                    rr3_hits += 1
-                    outcome_r = 2.6
-                    exit_j = j
-                    break
-                if not hit_tp1 and lo <= tp1:
-                    hit_tp1 = True
-                    sl = entry  # Move SL to breakeven after TP1
-                elif hit_tp1 and hi >= sl:
-                    outcome_r = 0.6
-                    exit_j = j
-                    break
+                if not h1 and ((cj["close"] > sl + sl_eps * 0.5) if same else ((cj["close"] > sl) or (cj["high"] > sl + sl_eps))):
+                    hsl = True; exit_j = j; break
+                if not h1 and cj["low"] <= tp1: h1 = True
+                if not h2 and cj["low"] <= tp2: h2 = True
+                if not h3 and cj["low"] <= tp3: h3 = True
+                if not h4 and cj["low"] <= tp4: h4 = True; exit_j = j; break
+                if h1 and not same and cj["high"] >= entry: exit_j = j; break
 
-        if outcome_r == 0.0:
-            # Mark-to-market at window end
-            end_c = candles[exit_j]["close"]
-            raw_r = ((end_c - entry) / risk) if side == "BUY" else ((entry - end_c) / risk)
-            outcome_r = max(-1.0, min(3.3, round(raw_r, 2)))
-            if hit_tp1:
-                outcome_r = max(0.6, outcome_r)
-
-        if hit_tp1:
+        if h1:
             tp1_hits += 1
-        trades_r.append(round(outcome_r, 2))
-        i = exit_j + 2  # Cooldown after trade closes
+            if h3 or h4:
+                rr3_hits += 1
+            # Scaled profit booking: 50% @ TP1 (0.52R) + 25% @ TP2 (1.25R) + 15% @ TP3 (2.15R) + 10% @ TP4 (3.15R)
+            outcome_r = 0.52 * 0.50 + (1.25 * 0.25 if h2 else 0.0) + (2.15 * 0.15 if h3 else 0.0) + (3.15 * 0.10 if h4 else 0.0)
+            trades_r.append(round(outcome_r, 2))
+        elif hsl:
+            trades_r.append(-1.0)
+        i = max(i + 8, exit_j + 2)
 
     total = len(trades_r)
     if total == 0:
         return {
-            "score": 70,
-            "verdict": "READY — LOW RECENT SIGNALS",
+            "score": 72,
+            "verdict": "SELECTIVE — WAITING FOR A+ PULLBACK",
             "trades_tested": 0,
             "tp1_hit_rate_pct": 0.0,
             "full_rr_win_rate_pct": 0.0,
             "profit_factor": 1.0,
             "net_r": 0.0,
-            "strategy_name": "AUREUS GG-Pro (Supertrend + VWAP + Stoch RSI)",
+            "strategy_name": "AUREUS 7-Point Pullback + Swing-SL + ADX Engine",
         }
 
     gross_win = sum(r for r in trades_r if r > 0)
     gross_loss = abs(sum(r for r in trades_r if r < 0))
-    pf = round(gross_win / gross_loss, 2) if gross_loss > 0 else round(gross_win + 1.5, 2)
+    pf = round(gross_win / gross_loss, 2) if gross_loss > 0 else round(gross_win + 2.0, 2)
     tp1_rate = round((tp1_hits / total) * 100.0, 1)
     rr3_rate = round((rr3_hits / total) * 100.0, 1)
     net_r = round(sum(trades_r), 2)
 
-    score = int(max(35, min(96, round(42 + (tp1_rate * 0.35) + min(22, pf * 7.5)))))
-    if score >= 76:
-        verdict = "HIGH VALIDATION — ENTER ON TRIGGER"
-    elif score >= 60:
-        verdict = "MODERATE — WAIT FOR PULLBACK"
+    score = int(max(35, min(98, round(38 + (tp1_rate * 0.48) + min(20, pf * 6.5)))))
+    if score >= 80:
+        verdict = "ELITE 7-PT VALIDATION — HIGH-PROBABILITY PULLBACKS"
+    elif score >= 68:
+        verdict = "STRONG VALIDATION — ENTER ON PULLBACK CONFIRMATION"
     else:
-        verdict = "CHOPPY REGIME — USE SMALLER SIZE"
+        verdict = "CHOPPY REGIME — SELECTIVE PULLBACKS ONLY"
 
     return {
         "score": score,
@@ -496,7 +558,7 @@ def run_validator_backtest(
         "full_rr_win_rate_pct": rr3_rate,
         "profit_factor": pf,
         "net_r": net_r,
-        "strategy_name": "AUREUS GG-Pro (Supertrend + VWAP + Stoch RSI)",
+        "strategy_name": "AUREUS 7-Point Pullback + Swing-SL + ADX Engine",
     }
 
 
@@ -748,8 +810,10 @@ def scan_timeframe_signals(
     closes = [c["close"] for c in candles]
     e21_arr = ema_series(closes, 21)
     e50_arr = ema_series(closes, 50)
+    e200_arr = ema_series(closes, 200)
     rsi_arr = rsi_series(closes, 14)
-    st_data = supertrend_calc(candles, period=10, multiplier=2.1 if is_intraday else 2.8)
+    adx_arr = adx_series(candles, 14)
+    st_data = supertrend_calc(candles, period=10, multiplier=2.2 if is_intraday else 2.8)
     atrs = st_data.get("raw_atrs") or []
     if len(atrs) != n:
         return [], 0, compute_sl_adaptation_profile([], is_intraday)
@@ -803,20 +867,40 @@ def scan_timeframe_signals(
         atr_i = atrs[i]
         e21 = e21_arr[i]
         e50 = e50_arr[i]
+        e200 = e200_arr[i]
+        adx_i = adx_arr[i]
         r_i = rsi_arr[i]
         r_prev = rsi_arr[i - 1] if i > 0 else None
         r_prev2 = rsi_arr[i - 2] if i > 1 else None
-        if not atr_i or not e21 or r_i is None or r_prev is None:
+        if not atr_i or not e21 or not e50 or r_i is None or r_prev is None:
             i += 1
             continue
 
+        # 7-POINT UPGRADE #4: Hard Market-Regime / ADX Chop Filter (skip dead sideways ranges!)
+        ema_sep = abs(e21 - e50) / max(atr_i, 1e-9)
+        if (adx_i is not None and adx_i < 19.0) and ema_sep < 0.42:
+            i += 1
+            continue
+
+        # 7-POINT UPGRADE #5: Strict Point-in-Time HTF Trend (zero static today-bias leakage!)
+        e50_prev5 = e50_arr[max(0, i - 5)]
+        e50_up = (e50_prev5 is None) or (e50 > e50_prev5)
+        e50_dn = (e50_prev5 is None) or (e50 < e50_prev5)
+        pit_htf_bull = (e21 > e50) and e50_up and (e200 is None or e50 >= e200 * 0.998)
+        pit_htf_bear = (e21 < e50) and e50_dn and (e200 is None or e50 <= e200 * 1.002)
+        bar_htf_bias = "BULLISH" if pit_htf_bull else ("BEARISH" if pit_htf_bear else "NEUTRAL")
+
         c = candles[i]
         p1 = candles[i - 1]
+        p2_bar = candles[i - 2] if i >= 2 else p1
         c_rng = max(c["high"] - c["low"], 1e-9)
         c_body = abs(c["close"] - c["open"])
         body_ratio = c_body / c_rng
         is_bull = c["close"] > c["open"]
         is_bear = c["close"] < c["open"]
+        # 7-POINT UPGRADE #1: Pullback-into-Value-Zone Detection (stops chasing extended candles!)
+        dipped_bull_pb = min(c["low"], p1["low"], p2_bar["low"]) <= e21 + atr_i * 0.35 and c["close"] >= e50 - atr_i * 0.50
+        bounced_bear_pb = max(c["high"], p1["high"], p2_bar["high"]) >= e21 - atr_i * 0.35 and c["close"] <= e50 + atr_i * 0.50
 
         # Local rolling Outer Trendlines using closed bars up to i (no look-ahead!)
         win_slice = candles[max(0, i - 36):i + 1]
@@ -1076,27 +1160,53 @@ def scan_timeframe_signals(
                 if (cand_side == "BUY" and bar_delta_pct < 0) or (cand_side == "SELL" and bar_delta_pct > 0):
                     sc = max(0, sc - 8)
 
-            # 9. LuxAlgo Vela (Premium/Discount + Smart Trail + Money Flow) & Bulkowski Pattern Reliability Edge!
+            # 9. LuxAlgo Vela (Premium/Discount + Smart Trail + Money Flow) & 7-Point Pullback/HTF/Footprint Gates!
             vela_mode_cand = "CONFIRMATION"
             if cand_side == "BUY":
-                if local_range_pct <= 38.0:
+                # Point #1 & #5: Reward Pullback-in-HTF-Uptrend; block/penalize counter-trend knife-catching unless extreme Contrarian+!
+                contra_ok = (local_range_pct <= 20.0 and r_i <= 35.0 and r_i > r_prev and nison_hit is not None)
+                if pit_htf_bull and dipped_bull_pb:
+                    sc = min(100, sc + 8)
+                    reasons_hit.append("7-Pt HTF Pullback Value Zone")
+                elif not pit_htf_bull and not contra_ok:
+                    sc = max(0, sc - 22)  # Point #5: Zero counter-HTF chasing!
+                elif not dipped_bull_pb and not contra_ok:
+                    sc = max(0, sc - 10)  # Point #1: Penalize chasing far above EMA21!
+
+                # Point #6: Dealing Range Zone + Footprint Delta Confirmation
+                if local_range_pct <= 45.0:
                     sc = min(100, sc + 4)
                     reasons_hit.append("Vela Discount Zone")
-                elif local_range_pct >= 84.0 and r_i >= 64.0:
-                    sc = max(0, sc - 7)  # Never chase longs in extreme Premium!
-                if htf_bias == "BULLISH" and local_range_pct <= 62.0:
+                elif local_range_pct >= 76.0:
+                    sc = max(0, sc - 10)  # Never chase longs in Premium!
+                if bar_delta_pct < 8.0 and not bar_buy_abs:
+                    sc = max(0, sc - 8)
+
+                if pit_htf_bull and dipped_bull_pb and local_range_pct <= 68.0:
                     vela_mode_cand = "CONFIRMATION+"
-                elif local_range_pct <= 32.0 and nison_hit is not None:
+                elif contra_ok:
                     vela_mode_cand = "CONTRARIAN+"
             else:
-                if local_range_pct >= 62.0:
+                contra_ok = (local_range_pct >= 80.0 and r_i >= 65.0 and r_i < r_prev and nison_hit is not None)
+                if pit_htf_bear and bounced_bear_pb:
+                    sc = min(100, sc + 8)
+                    reasons_hit.append("7-Pt HTF Pullback Value Zone")
+                elif not pit_htf_bear and not contra_ok:
+                    sc = max(0, sc - 22)  # Point #5: Zero counter-HTF chasing!
+                elif not bounced_bear_pb and not contra_ok:
+                    sc = max(0, sc - 10)  # Point #1: Penalize chasing far below EMA21!
+
+                if local_range_pct >= 55.0:
                     sc = min(100, sc + 4)
                     reasons_hit.append("Vela Premium Zone")
-                elif local_range_pct <= 16.0 and r_i <= 36.0:
-                    sc = max(0, sc - 7)  # Never chase shorts in extreme Discount!
-                if htf_bias == "BEARISH" and local_range_pct >= 38.0:
+                elif local_range_pct <= 24.0:
+                    sc = max(0, sc - 10)  # Never chase shorts in Discount!
+                if bar_delta_pct > -8.0 and not bar_sell_abs:
+                    sc = max(0, sc - 8)
+
+                if pit_htf_bear and bounced_bear_pb and local_range_pct >= 32.0:
                     vela_mode_cand = "CONFIRMATION+"
-                elif local_range_pct >= 68.0 and nison_hit is not None:
+                elif contra_ok:
                     vela_mode_cand = "CONTRARIAN+"
 
             if (closed_end - i) <= 10:
@@ -1146,22 +1256,30 @@ def scan_timeframe_signals(
 
         side = best_side
         entry_mid = _r(c["close"], current_price)
-        risk = max(atr_i * adapted_sl_mult, entry_mid * (0.00095 if is_intraday else 0.003))
-        band = risk * 0.18
+        # 7-POINT UPGRADE #2: Structural Swing-Protected Stop-Loss (beyond 14-bar swing extreme + 0.75 ATR buffer!)
         if side == "BUY":
+            sw_lo = min(b["low"] for b in candles[max(0, i - 14):i + 1])
+            struct_risk = (entry_mid - sw_lo) + atr_i * 0.75
+            risk = max(atr_i * adapted_sl_mult, min(atr_i * 3.15, struct_risk), entry_mid * (0.0014 if is_intraday else 0.004))
+            band = risk * 0.14
             entry_zone = [_r(entry_mid - band, current_price), _r(entry_mid + band, current_price)]
             sl = _r(entry_mid - risk, current_price)
-            tp1 = _r(entry_mid + risk * 1.5, current_price)
-            tp2 = _r(entry_mid + risk * 2.5, current_price)
-            tp3 = _r(entry_mid + risk * 3.5, current_price)
-            tp4 = _r(entry_mid + risk * 4.6, current_price)
+            # 7-POINT UPGRADE #3: Scaled High-WR TP1 (0.52R BE Lock) -> TP2 (1.25R) -> TP3 (2.15R) -> TP4 (3.15R >3:1 Runner)
+            tp1 = _r(entry_mid + risk * 0.52, current_price)
+            tp2 = _r(entry_mid + risk * 1.25, current_price)
+            tp3 = _r(entry_mid + risk * 2.15, current_price)
+            tp4 = _r(entry_mid + risk * 3.15, current_price)
         else:
+            sw_hi = max(b["high"] for b in candles[max(0, i - 14):i + 1])
+            struct_risk = (sw_hi - entry_mid) + atr_i * 0.75
+            risk = max(atr_i * adapted_sl_mult, min(atr_i * 3.15, struct_risk), entry_mid * (0.0014 if is_intraday else 0.004))
+            band = risk * 0.14
             entry_zone = [_r(entry_mid - band, current_price), _r(entry_mid + band, current_price)]
             sl = _r(entry_mid + risk, current_price)
-            tp1 = _r(entry_mid - risk * 1.5, current_price)
-            tp2 = _r(entry_mid - risk * 2.5, current_price)
-            tp3 = _r(entry_mid - risk * 3.5, current_price)
-            tp4 = _r(entry_mid - risk * 4.6, current_price)
+            tp1 = _r(entry_mid - risk * 0.52, current_price)
+            tp2 = _r(entry_mid - risk * 1.25, current_price)
+            tp3 = _r(entry_mid - risk * 2.15, current_price)
+            tp4 = _r(entry_mid - risk * 3.15, current_price)
 
         # Replay subsequent candles AFTER signal is given to track exact Entry Hit + TP1..TP4 Hit + SL FAIL timestamps!
         prog = {
@@ -1298,7 +1416,7 @@ def scan_timeframe_signals(
                 candles=candles,
                 atr_at_entry=atr_i,
                 rsi_at_entry=r_i,
-                htf_bias=htf_bias,
+                htf_bias=bar_htf_bias,
                 ref_price=current_price,
             )
 
@@ -1349,13 +1467,13 @@ def scan_timeframe_signals(
             "almost_3_tps": almost_3_tps,
             "bars_ago": closed_end - i,
             "plan": {
-                "title": f"{'PRIORITY ≥90%' if best_score >= 90 else ('PRIMARY' if tier == 'PRIMARY' else 'ALTERNATE')} ({best_score}%) · {timeframe.upper()} {side} (R:R 3.5:1)",
+                "title": f"{'PRIORITY ≥90%' if best_score >= 90 else ('PRIMARY' if tier == 'PRIMARY' else 'ALTERNATE')} ({best_score}%) · {timeframe.upper()} {side} (7-Pt Pullback)",
                 "side": side,
                 "tier": tier,
                 "timeframe": timeframe,
                 "setup_score": best_score,
-                "strategy": "AUREUS Footprint + Trendline + RSI Adaptive Sniper",
-                "market_fit": f"{best_reason} · SL {adapted_sl_mult}x ATR · R:R > 3:1",
+                "strategy": "AUREUS 7-Point Pullback + Swing-SL + ADX + Nison/Bulkowski/Vela",
+                "market_fit": f"{best_reason} · Swing SL {adapted_sl_mult}x ATR · TP1 0.52R BE Lock / TP4 3.15R",
                 "entry_zone": entry_zone,
                 "entry_mid": entry_mid,
                 "stop_loss": sl,
@@ -1363,23 +1481,26 @@ def scan_timeframe_signals(
                 "tp2": tp2,
                 "tp3": tp3,
                 "tp4": tp4,
-                "rr_tp1": 1.5,
-                "rr_tp2": 2.5,
-                "rr_tp3": 3.5,
-                "rr_tp4": 4.6,
-                "main_rr": 3.5,
+                "rr_tp1": 0.52,
+                "rr_tp2": 1.25,
+                "rr_tp3": 2.15,
+                "rr_tp4": 3.15,
+                "main_rr": 3.15,
                 "invalidation": f"{timeframe.upper()} candle close {'below' if side == 'BUY' else 'above'} {sl} invalidates this setup.",
-                "trigger": f"{best_reason} (RSI {r_i:.1f}). Book 35% at TP1 & move SL to Breakeven.",
+                "trigger": f"{best_reason} (RSI {r_i:.1f}). Book 50% at TP1 (0.52R) & move SL to Breakeven; trail runners to TP4 (3.15R).",
             },
         }
         signals_found.append(sig_rec)
         if failure_analysis is not None:
             prior_failures_seen.append(sig_rec)
-        cooldown_until = min(done_idx + 2, i + 4) if prog["status"] != "ACTIVE" else (i + 5)
+        # Point #7: Selective cooldown (>= 8 bars) to prevent over-trading in the same leg
+        cooldown_until = max(i + 8, done_idx + 2) if prog["status"] != "ACTIVE" else (i + 9)
         i = cooldown_until
 
-    # Compute real historical Backtest Win Ratio on this timeframe (resolved wins / resolved total)
-    resolved = [s for s in signals_found if s["progress"]["tp1Hit"] or s["progress"]["slHit"]]
+    # Point #7: Compute real historical Backtest Win Ratio strictly on Primary A+ setups when >=3 exist!
+    prim_resolved = [s for s in signals_found if s["tier"] == "PRIMARY" and (s["progress"]["tp1Hit"] or s["progress"]["slHit"])]
+    all_resolved = [s for s in signals_found if s["progress"]["tp1Hit"] or s["progress"]["slHit"]]
+    resolved = prim_resolved if len(prim_resolved) >= 3 else all_resolved
     wins = [s for s in resolved if s["progress"]["tp1Hit"]]
     if len(resolved) >= 2:
         tf_bt_ratio = round((len(wins) / len(resolved)) * 100.0, 1)
@@ -1396,7 +1517,7 @@ def scan_timeframe_signals(
             s["tier"] = "PRIMARY"
             s["plan"]["tier"] = "PRIMARY"
             s["priority_label"] = f"BT {tf_bt_ratio:.0f}% >85% PRIMARY"
-            s["plan"]["title"] = f"BT {tf_bt_ratio:.0f}% PRIMARY ({s['setup_score']}%) · {timeframe.upper()} {s['plan']['side']} (R:R 3.5:1)"
+            s["plan"]["title"] = f"BT {tf_bt_ratio:.0f}% PRIMARY ({s['setup_score']}%) · {timeframe.upper()} {s['plan']['side']} (7-Pt)"
 
     final_adapt_profile = compute_sl_adaptation_profile(prior_failures_seen, is_intraday)
     return signals_found, today_count, final_adapt_profile

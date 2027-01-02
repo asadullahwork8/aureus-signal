@@ -1418,7 +1418,7 @@ function renderSignalAndPlan(a) {
     if (vVerdict) vVerdict.textContent = val.verdict;
     const vStats = document.getElementById("validatorStats");
     if (vStats) {
-      vStats.textContent = `Backtested ${val.trades_tested} trades · TP1 Hit Rate: ${val.tp1_hit_rate_pct}% · Full >3R: ${val.full_rr_win_rate_pct}% · PF: ${val.profit_factor} · Net: ${val.net_r >= 0 ? "+" : ""}${val.net_r}R`;
+      vStats.textContent = `7-Pt Backtested ${val.trades_tested} trades · TP1 Hit Rate: ${val.tp1_hit_rate_pct}% · Runner TP3/4: ${val.full_rr_win_rate_pct}% · PF: ${val.profit_factor} · Net: ${val.net_r >= 0 ? "+" : ""}${val.net_r}R`;
     }
   }
 
@@ -1549,7 +1549,7 @@ function renderSignalAndPlan(a) {
   badge.textContent = plan.side;
   badge.className = `plan-side-badge ${plan.side}`;
   document.getElementById("planName").textContent = plan.title;
-  if (rrBadge) rrBadge.textContent = `${shared.setup_score}% · R:R ${plan.rr_tp3}:1`;
+  if (rrBadge) rrBadge.textContent = `${shared.setup_score}% · TP4 ${plan.rr_tp4 || plan.rr_tp3}:1`;
   document.getElementById("planFit").textContent = plan.market_fit;
 
   document.getElementById("planEntry").textContent = `$${fmtPrice(plan.entry_zone[0], dec)} – $${fmtPrice(plan.entry_zone[1], dec)}`;

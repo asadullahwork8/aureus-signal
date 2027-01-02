@@ -352,7 +352,7 @@ def compute_sl_adaptation_profile(failed_signals: List[Dict[str, Any]], is_intra
     Studies recent SL-hit failures and derives live adaptive rules applied automatically
     to new signals (SL buffer adjustment, HTF trend filter, RSI band tightening, Footprint guard).
     """
-    base_sl_mult = 1.05 if is_intraday else 1.25
+    base_sl_mult = 2.20 if is_intraday else 2.45
     counts: Dict[str, int] = {}
     for f in failed_signals:
         code = (f.get("failure_analysis") or {}).get("code")
@@ -386,9 +386,9 @@ def compute_sl_adaptation_profile(failed_signals: List[Dict[str, Any]], is_intra
         require_footprint_guard = True
         adaptations.append(f"Activated Footprint Delta Absorption guard (-10 pt trap penalty) after {counts['FOOTPRINT_TRAP']} Order-Flow Trap(s).")
 
-    sl_mult = round(min(1.65, sl_mult), 2)
+    sl_mult = round(min(2.95, sl_mult), 2)
     if not adaptations:
-        adaptations.append("No recurring SL failure traps detected — standard precision Footprint + Trendline + RSI parameters active.")
+        adaptations.append("7-Point Swing-Protected SL (2.2x+ ATR) + ADX Chop Filter + HTF Pullback Engine active.")
 
     top_causes = [
         {"code": k, "label": k.replace("_", " ").title(), "count": v}
