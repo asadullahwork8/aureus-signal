@@ -1431,6 +1431,42 @@ def scan_timeframe_signals(
             prog["tp2Hit"] and not prog["slHit"] and prog["status"] == "ACTIVE" and approaching_tp3 and dist_to_tp3_pct <= 0.45
         )
 
+        # Exact Step-by-Step Trailing Stop-Loss (Trail SL) Prices for Every TP Stage!
+        be_trail_sl = _r(entry_mid * (1.0005 if side == "BUY" else 0.9995), current_price)
+        tp2_trail_sl = tp1
+        tp3_trail_sl = tp2
+        if prog["tp3Hit"] or prog["tp4Hit"]:
+            cur_trail_sl = tp3_trail_sl
+            trail_stage = "TP3_LOCK_TP2"
+            trail_label = "TP3 HIT → TRAIL SL @ TP2"
+            trail_active = True
+        elif prog["tp2Hit"]:
+            cur_trail_sl = tp2_trail_sl
+            trail_stage = "TP2_LOCK_TP1"
+            trail_label = "TP2 HIT → TRAIL SL @ TP1"
+            trail_active = True
+        elif prog["tp1Hit"]:
+            cur_trail_sl = be_trail_sl
+            trail_stage = "TP1_BE"
+            trail_label = "TP1 HIT → TRAIL SL @ BE"
+            trail_active = True
+        else:
+            cur_trail_sl = sl
+            trail_stage = "INITIAL"
+            trail_label = "On TP1 Hit → Move SL to BE"
+            trail_active = False
+
+        trail_sl_info = {
+            "active": trail_active,
+            "stage": trail_stage,
+            "label": trail_label,
+            "initial_sl": sl,
+            "current_price": cur_trail_sl,
+            "at_tp1": be_trail_sl,
+            "at_tp2": tp2_trail_sl,
+            "at_tp3": tp3_trail_sl,
+        }
+
         sig_id = f"{symbol}-{timeframe.upper()}-{dt_given.strftime('%m%d-%H%M')}"
         sig_rec = {
             "has_active_signal": True,
@@ -1445,6 +1481,7 @@ def scan_timeframe_signals(
             "vela_mode": best_vela_mode,
             "nison_candle": best_nison_tag,
             "bulkowski_grade": bk_grade if bk_matched else None,
+            "trail_sl": trail_sl_info,
             "signal_id": sig_id,
             "date_iso": dt_given.strftime("%Y-%m-%d"),
             "date_short": dt_given.strftime("%b %d"),
@@ -1477,6 +1514,7 @@ def scan_timeframe_signals(
                 "entry_zone": entry_zone,
                 "entry_mid": entry_mid,
                 "stop_loss": sl,
+                "trail_sl": trail_sl_info,
                 "tp1": tp1,
                 "tp2": tp2,
                 "tp3": tp3,
@@ -1487,7 +1525,7 @@ def scan_timeframe_signals(
                 "rr_tp4": 3.15,
                 "main_rr": 3.15,
                 "invalidation": f"{timeframe.upper()} candle close {'below' if side == 'BUY' else 'above'} {sl} invalidates this setup.",
-                "trigger": f"{best_reason} (RSI {r_i:.1f}). Book 50% at TP1 (0.52R) & move SL to Breakeven; trail runners to TP4 (3.15R).",
+                "trigger": f"{best_reason} (RSI {r_i:.1f}). Book 50% at TP1 → Trail SL to {be_trail_sl} (BE); at TP2 → {tp2_trail_sl}; at TP3 → {tp3_trail_sl}.",
             },
         }
         signals_found.append(sig_rec)

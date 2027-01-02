@@ -599,24 +599,40 @@
                   <div class="lvl-val mono" id="planEntry">--</div>
                 </div>
                 <div class="level-box sl" id="boxPlanSl">
-                  <div class="lvl-lbl">STOP-LOSS (SL) <span id="planSlStatus"></span></div>
-                  <div class="lvl-val mono" id="planSl">--</div>
+                  <div class="lvl-lbl">
+                    <span>STOP-LOSS / TRAIL SL</span>
+                    <span id="planTrailStage" class="trail-stage-lbl">INITIAL</span>
+                  </div>
+                  <div class="sl-split-row mono">
+                    <div>
+                      <span class="sl-mini-lbl">SL</span>
+                      <div class="lvl-val" id="planSl">--</div>
+                    </div>
+                    <div class="trail-sl-side" id="planTrailSide">
+                      <span class="sl-mini-lbl">TRAIL SL</span>
+                      <div class="lvl-val trail-val" id="planTrailSl">--</div>
+                    </div>
+                  </div>
                 </div>
                 <div class="level-box tp" id="boxPlanTp1">
                   <div class="lvl-lbl">TP 1 (50% BE LOCK) <span class="rr" id="planRr1"></span></div>
                   <div class="lvl-val mono" id="planTp1">--</div>
+                  <div class="tp-trail-sub mono" id="planTp1Trail">Trail SL &rarr; --</div>
                 </div>
                 <div class="level-box tp" id="boxPlanTp2">
                   <div class="lvl-lbl">TP 2 (25% SCALE) <span class="rr" id="planRr2"></span></div>
                   <div class="lvl-val mono" id="planTp2">--</div>
+                  <div class="tp-trail-sub mono" id="planTp2Trail">Trail SL &rarr; --</div>
                 </div>
                 <div class="level-box tp" id="boxPlanTp3">
                   <div class="lvl-lbl">TP 3 (15% SWING) <span class="rr" id="planRr3"></span></div>
                   <div class="lvl-val mono" id="planTp3">--</div>
+                  <div class="tp-trail-sub mono" id="planTp3Trail">Trail SL &rarr; --</div>
                 </div>
                 <div class="level-box tp" id="boxPlanTp4">
                   <div class="lvl-lbl">TP 4 (10% &gt;3R) <span class="rr" id="planRr4"></span></div>
                   <div class="lvl-val mono" id="planTp4">--</div>
+                  <div class="tp-trail-sub mono" id="planTp4Trail">Final Runner Target</div>
                 </div>
               </div>
 

@@ -2721,6 +2721,83 @@ select:focus, input:focus {
   font-size: 10px;
 }
 
+/* SIDE-BY-SIDE TRAILING SL PRICE INDICATORS */
+.sl-split-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  align-items: end;
+  margin-top: 4px;
+}
+
+.sl-mini-lbl {
+  display: block;
+  font-size: 9px;
+  font-weight: 700;
+  color: var(--text-muted);
+  letter-spacing: 0.4px;
+}
+
+.trail-sl-side {
+  border-left: 1px dashed rgba(56, 189, 248, 0.35);
+  padding-left: 8px;
+}
+
+.trail-sl-side .lvl-val.trail-val {
+  color: #94a3b8;
+  font-size: 13px;
+}
+
+.trail-sl-side.active {
+  border-left-color: #22d3ee;
+}
+
+.trail-sl-side.active .sl-mini-lbl {
+  color: #22d3ee;
+}
+
+.trail-sl-side.active .lvl-val.trail-val {
+  color: #22d3ee;
+  text-shadow: 0 0 10px rgba(34, 211, 238, 0.35);
+}
+
+.level-box.sl.trail-locked {
+  border-color: rgba(34, 211, 238, 0.65);
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.08), rgba(34, 211, 238, 0.1));
+}
+
+.level-box.sl.trail-locked #planSl {
+  text-decoration: line-through;
+  opacity: 0.55;
+  font-size: 12px;
+}
+
+.trail-stage-lbl {
+  font-size: 9px;
+  font-weight: 800;
+  color: #22d3ee;
+  letter-spacing: 0.3px;
+}
+
+.tp-trail-sub {
+  margin-top: 3px;
+  font-size: 9.5px;
+  color: #94a3b8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tp-trail-sub.active {
+  color: #22d3ee;
+  font-weight: 700;
+}
+
+.choice-trail-box {
+  color: #22d3ee;
+  font-weight: 700;
+}
+
 /* FOOTER */
 .footer {
   display: flex;

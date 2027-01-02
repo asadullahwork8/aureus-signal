@@ -329,7 +329,30 @@ function updateLiveSharedProgress(livePrice) {
       setPinnedPrimarySignal(sig);
     }
     renderSignalAndPlan(a);
+    renderChartOverlays();
   }
+}
+
+function computeLiveTrailSl(sig) {
+  if (!sig || !sig.plan) return null;
+  const p = sig.plan;
+  const pr = sig.progress || {};
+  const t = sig.trail_sl || p.trail_sl || {};
+  const isBuy = p.side === "BUY";
+  const atTp1 = t.at_tp1 ?? (p.entry_mid ? p.entry_mid * (isBuy ? 1.0005 : 0.9995) : p.entry_mid);
+  const atTp2 = t.at_tp2 ?? p.tp1;
+  const atTp3 = t.at_tp3 ?? p.tp2;
+
+  if (pr.tp3Hit || pr.tp4Hit) {
+    return { active: true, stage: "TP3_LOCK_TP2", label: "TP3 HIT → LOCK TP2", current: atTp3, atTp1, atTp2, atTp3 };
+  }
+  if (pr.tp2Hit) {
+    return { active: true, stage: "TP2_LOCK_TP1", label: "TP2 HIT → LOCK TP1", current: atTp2, atTp1, atTp2, atTp3 };
+  }
+  if (pr.tp1Hit) {
+    return { active: true, stage: "TP1_BE", label: "TP1 HIT → BE LOCK", current: atTp1, atTp1, atTp2, atTp3 };
+  }
+  return { active: false, stage: "INITIAL", label: "AT TP1 → BE", current: p.stop_loss, atTp1, atTp2, atTp3 };
 }
 
 let chart = null;
@@ -999,6 +1022,12 @@ function renderChartOverlays() {
       const prefix = state.customEval ? "MY " : "";
       addLine(entryP, "#f5b942", `${prefix}${src.side}`, LightweightCharts.LineStyle.Dashed, 2);
       addLine(src.stop_loss, "#ef4444", `${prefix}SL`, LightweightCharts.LineStyle.Solid, 2);
+      if (!state.customEval && sig) {
+        const tr = computeLiveTrailSl(sig);
+        if (tr && tr.active && tr.current) {
+          addLine(tr.current, "#22d3ee", `TRAIL SL (${tr.stage === "TP1_BE" ? "BE" : (tr.stage === "TP2_LOCK_TP1" ? "TP1" : "TP2")})`, LightweightCharts.LineStyle.Solid, 2);
+        }
+      }
       addLine(src.tp1, "#22c55e", `${prefix}TP1`, LightweightCharts.LineStyle.Dashed, 2);
       addLine(src.tp2, "#10b981", `${prefix}TP2`, LightweightCharts.LineStyle.Dashed, 1);
       addLine(src.tp3, "#059669", `${prefix}TP3 >3R`, LightweightCharts.LineStyle.Solid, 2);
@@ -1526,6 +1555,16 @@ function renderSignalAndPlan(a) {
 
     document.getElementById("planEntry").textContent = isAltTab ? "-- (NO 75–84% SETUP)" : "-- (WAITING ≥85%)";
     document.getElementById("planSl").textContent = "--";
+    const tSlEl = document.getElementById("planTrailSl");
+    if (tSlEl) tSlEl.textContent = "--";
+    const tStgEl = document.getElementById("planTrailStage");
+    if (tStgEl) tStgEl.textContent = "WAITING";
+    document.getElementById("planTrailSide")?.classList.remove("active");
+    document.getElementById("boxPlanSl")?.classList.remove("trail-locked");
+    ["planTp1Trail", "planTp2Trail", "planTp3Trail"].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) { el.textContent = "Trail SL → --"; el.classList.remove("active"); }
+    });
     document.getElementById("planTp1").textContent = "--";
     document.getElementById("planTp2").textContent = "--";
     document.getElementById("planTp3").textContent = "--";
@@ -1556,6 +1595,36 @@ function renderSignalAndPlan(a) {
 
   document.getElementById("planEntry").textContent = `$${fmtPrice(plan.entry_zone[0], dec)} – $${fmtPrice(plan.entry_zone[1], dec)}`;
   document.getElementById("planSl").textContent = `$${fmtPrice(plan.stop_loss, dec)}`;
+
+  // Side-by-side Live Trail SL Price (updates dynamically as TP1 / TP2 / TP3 hit!)
+  const tr = computeLiveTrailSl(shared);
+  const trailSlEl = document.getElementById("planTrailSl");
+  const trailStageEl = document.getElementById("planTrailStage");
+  const trailSideEl = document.getElementById("planTrailSide");
+  const slBoxEl = document.getElementById("boxPlanSl");
+  if (tr && trailSlEl) {
+    trailSlEl.textContent = tr.active ? `$${fmtPrice(tr.current, dec)}` : `$${fmtPrice(tr.atTp1, dec)} (BE)`;
+    if (trailStageEl) trailStageEl.textContent = tr.label;
+    if (trailSideEl) trailSideEl.classList.toggle("active", !!tr.active);
+    if (slBoxEl) slBoxEl.classList.toggle("trail-locked", !!tr.active);
+  }
+
+  const tp1TrEl = document.getElementById("planTp1Trail");
+  const tp2TrEl = document.getElementById("planTp2Trail");
+  const tp3TrEl = document.getElementById("planTp3Trail");
+  if (tr && tp1TrEl) {
+    tp1TrEl.textContent = prog.tp1Hit ? `✓ MOVE SL → $${fmtPrice(tr.atTp1, dec)} (BE)` : `At TP1 → SL $${fmtPrice(tr.atTp1, dec)} (BE)`;
+    tp1TrEl.classList.toggle("active", !!prog.tp1Hit);
+  }
+  if (tr && tp2TrEl) {
+    tp2TrEl.textContent = prog.tp2Hit ? `✓ MOVE SL → $${fmtPrice(tr.atTp2, dec)} (TP1)` : `At TP2 → SL $${fmtPrice(tr.atTp2, dec)}`;
+    tp2TrEl.classList.toggle("active", !!prog.tp2Hit);
+  }
+  if (tr && tp3TrEl) {
+    tp3TrEl.textContent = prog.tp3Hit ? `✓ MOVE SL → $${fmtPrice(tr.atTp3, dec)} (TP2)` : `At TP3 → SL $${fmtPrice(tr.atTp3, dec)}`;
+    tp3TrEl.classList.toggle("active", !!prog.tp3Hit);
+  }
+
   document.getElementById("planTp1").textContent = `$${fmtPrice(plan.tp1, dec)}${prog.tp1Hit ? " ✓" : ""}`;
   document.getElementById("planTp2").textContent = `$${fmtPrice(plan.tp2, dec)}${prog.tp2Hit ? " ✓" : ""}`;
   document.getElementById("planTp3").textContent = `$${fmtPrice(plan.tp3, dec)}${prog.tp3Hit ? " ✓" : ""}`;
@@ -1859,6 +1928,11 @@ function buildSignalChoiceCardHtml(s, dec, activeSig) {
       ? `<div style="font-size:10px; color:#7dd3fc;">&#129302; AI Adapted (SL ${s.sl_atr_mult}x ATR): ${s.adaptation_note}</div>`
       : "");
 
+  const tr = computeLiveTrailSl(s);
+  const trailLevelHtml = (tr && tr.active)
+    ? `<div class="choice-trail-box"><span>TRAIL SL:</span> $${fmtPrice(tr.current, dec)} <span style="font-size:9px;">(${tr.stage === "TP1_BE" ? "BE" : (tr.stage === "TP2_LOCK_TP1" ? "TP1" : "TP2")})</span></div>`
+    : `<div class="text-gold"><span>SCORE:</span> ${s.setup_score}%</div>`;
+
   return `
     <div class="sig-choice-card ${isSelected ? "selected" : ""} ${isFailed ? "failed-card" : ""}">
       <div class="sig-choice-top">
@@ -1870,17 +1944,17 @@ function buildSignalChoiceCardHtml(s, dec, activeSig) {
         <span class="tag ${tierCls} mono" style="margin-left:auto;">${tierTxt}</span>
       </div>
       <div class="tp-dot-strip">
-        <span class="tp-dot ${pr.tp1Hit ? "hit" : ""}">TP1 ${pr.tp1Hit ? "✓" : ""} $${fmtPrice(p.tp1, dec)}</span>
-        <span class="tp-dot ${pr.tp2Hit ? "hit" : ""}">TP2 ${pr.tp2Hit ? "✓" : ""} $${fmtPrice(p.tp2, dec)}</span>
-        <span class="tp-dot ${pr.tp3Hit ? "hit" : ""}">TP3 ${pr.tp3Hit ? "✓" : ""} $${fmtPrice(p.tp3, dec)}</span>
+        <span class="tp-dot ${pr.tp1Hit ? "hit" : ""}">TP1 ${pr.tp1Hit ? "✓" : ""} $${fmtPrice(p.tp1, dec)}${pr.tp1Hit && tr ? ` · SL→$${fmtPrice(tr.atTp1, dec)}` : ""}</span>
+        <span class="tp-dot ${pr.tp2Hit ? "hit" : ""}">TP2 ${pr.tp2Hit ? "✓" : ""} $${fmtPrice(p.tp2, dec)}${pr.tp2Hit && tr ? ` · SL→$${fmtPrice(tr.atTp2, dec)}` : ""}</span>
+        <span class="tp-dot ${pr.tp3Hit ? "hit" : ""}">TP3 ${pr.tp3Hit ? "✓" : ""} $${fmtPrice(p.tp3, dec)}${pr.tp3Hit && tr ? ` · SL→$${fmtPrice(tr.atTp3, dec)}` : ""}</span>
         ${p.tp4 ? `<span class="tp-dot ${pr.tp4Hit ? "hit" : ""}">TP4 ${pr.tp4Hit ? "✓" : ""} $${fmtPrice(p.tp4, dec)}</span>` : ""}
       </div>
       <div class="lifecycle-strip">${buildLifecycleHtml(s)}</div>
       ${failReasonHtml}
       <div class="sig-choice-levels mono">
         <div><span style="color:var(--text-muted)">ENTRY:</span> $${fmtPrice(p.entry_mid, dec)}</div>
-        <div class="text-red"><span>SL:</span> $${fmtPrice(p.stop_loss, dec)}</div>
-        <div class="text-gold"><span>SCORE:</span> ${s.setup_score}%</div>
+        <div class="text-red" style="${tr && tr.active ? "text-decoration:line-through; opacity:0.65;" : ""}"><span>SL:</span> $${fmtPrice(p.stop_loss, dec)}</div>
+        ${trailLevelHtml}
       </div>
       <div class="sig-choice-foot">
         <span>${s.reason_summary || "Footprint + Trendline + RSI"}</span>
