@@ -127,10 +127,10 @@
           <div class="feed-diff mono" id="liveBybitDiff">vs Spot Gold: --</div>
         </div>
 
-        <div class="feed-chip">
+        <div class="feed-chip" id="liveComexCard">
           <div class="feed-chip-top">
-            <span class="feed-name">COMEX Futures (GC=F)</span>
-            <span class="ws-tag muted">FUTURES</span>
+            <span class="feed-name" id="liveComexName">COMEX Futures (GC=F)</span>
+            <span class="ws-tag muted" id="liveComexBadge">FUTURES</span>
           </div>
           <div class="feed-price mono" id="liveComexPrice">--</div>
           <div class="feed-diff mono" id="liveComexDiff">Futures Basis: --</div>
@@ -203,7 +203,7 @@
     <section class="kpi-strip" id="kpiStrip">
       <div class="kpi-card gold-accent">
         <div class="kpi-head">
-          <span>Spot Gold (XAU/USD)</span>
+          <span id="kpiCard1Title">Spot Gold (XAU/USD)</span>
           <span class="tag tag-gold" id="kpiFiatTrend">--</span>
         </div>
         <div class="kpi-val mono" id="kpiFiatPrice">--</div>
@@ -230,7 +230,7 @@
 
       <div class="kpi-card">
         <div class="kpi-head">
-          <span>US Dollar (DXY)</span>
+          <span id="kpiCard4Title">US Dollar (DXY)</span>
           <span class="tag" id="kpiDxyTrend">--</span>
         </div>
         <div class="kpi-val mono" id="kpiDxyPrice">--</div>
@@ -239,7 +239,7 @@
 
       <div class="kpi-card">
         <div class="kpi-head">
-          <span>US 10Y Yield</span>
+          <span id="kpiCard5Title">US 10Y Yield</span>
           <span class="tag" id="kpiTnxTrend">--</span>
         </div>
         <div class="kpi-val mono" id="kpiTnxPrice">--</div>
@@ -248,7 +248,7 @@
 
       <div class="kpi-card">
         <div class="kpi-head">
-          <span>Public News Pulse</span>
+          <span id="kpiCard6Title">Public News Pulse</span>
           <span class="tag" id="kpiNewsTag">--</span>
         </div>
         <div class="kpi-val mono" id="kpiNewsScore">--</div>
@@ -443,13 +443,13 @@
         <section class="panel accordion-panel" id="newsPanel">
           <div class="panel-header accordion-header" role="button" tabindex="0" aria-expanded="false">
             <div>
-              <h2 class="panel-title">&#128240; Forex Factory Calendar &amp; Live Public News</h2>
+              <h2 class="panel-title" id="newsPanelTitle">&#128240; Forex Factory Calendar &amp; Live Public News</h2>
               <div class="catalyst-row" id="catalystTags"></div>
             </div>
             <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
               <div class="segmented small accordion-no-toggle" id="newsFilter">
                 <button data-filter="ALL" class="active">All News</button>
-                <button data-filter="FF">Forex Factory</button>
+                <button data-filter="FF" id="ffFilterBtn">Forex Factory</button>
                 <button data-filter="BEARISH">Bearish</button>
                 <button data-filter="BULLISH">Bullish</button>
                 <button data-filter="IMPACT">High Impact</button>
@@ -459,8 +459,8 @@
           </div>
 
           <div class="accordion-body">
-            <!-- Forex Factory Economic Calendar Strip -->
-            <div class="ff-calendar-box">
+            <!-- Forex Factory Economic Calendar Strip (Gold / USD macro only) -->
+            <div class="ff-calendar-box" id="ffCalendarBox">
               <div class="ff-cal-head">
                 <span class="sr-subtitle text-gold" style="margin:0;">FOREX FACTORY WEEKLY ECONOMIC CALENDAR (USD &amp; HIGH IMPACT)</span>
                 <a href="https://www.forexfactory.com/calendar" target="_blank" rel="noopener noreferrer" class="ff-link">Open ForexFactory.com &nearr;</a>

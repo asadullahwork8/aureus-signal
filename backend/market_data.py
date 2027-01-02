@@ -17,13 +17,13 @@ HEADERS = {
 BINANCE_TF_MAP = {"1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m", "1h": "1h", "4h": "4h", "1d": "1d"}
 BYBIT_TF_MAP = {"1m": "1", "5m": "5", "15m": "15", "30m": "30", "1h": "60", "4h": "240", "1d": "D"}
 YAHOO_TF_MAP = {
-    "1m": ("1d", "1m"),
-    "5m": ("5d", "5m"),
-    "15m": ("5d", "15m"),
+    "1m": ("5d", "1m"),
+    "5m": ("1mo", "5m"),
+    "15m": ("1mo", "15m"),
     "30m": ("1mo", "30m"),
-    "1h": ("1mo", "60m"),
-    "4h": ("3mo", "60m"),  # resampled to 4h
-    "1d": ("1y", "1d"),
+    "1h": ("3mo", "60m"),
+    "4h": ("6mo", "60m"),  # resampled to 4h
+    "1d": ("2y", "1d"),
 }
 
 
@@ -42,7 +42,7 @@ async def fetch_binance_candles(
     symbol: str,
     timeframe: str = "4h",
     market: str = "spot",
-    limit: int = 220,
+    limit: int = 500,
 ) -> List[Dict[str, Any]]:
     tf = BINANCE_TF_MAP.get(timeframe, "4h")
     urls = (
@@ -81,7 +81,7 @@ async def fetch_bybit_candles(
     symbol: str,
     timeframe: str = "4h",
     market: str = "linear",
-    limit: int = 220,
+    limit: int = 500,
 ) -> List[Dict[str, Any]]:
     tf = BYBIT_TF_MAP.get(timeframe, "240")
     cat = "linear" if market == "futures" else "spot"
@@ -158,7 +158,7 @@ async def fetch_yahoo_candles(
         candles = _resample_candles(candles, 4 * 3600)
 
     return {
-        "candles": candles[-220:],
+        "candles": candles[-500:],
         "meta": {
             "symbol": ticker,
             "price": meta.get("regularMarketPrice") or (candles[-1]["close"] if candles else None),
@@ -189,7 +189,7 @@ async def fetch_spot_xau_candles(
     now_ts = int(now_dt.timestamp())
     gc_res, paxg_candles = await asyncio.gather(
         fetch_yahoo_candles(session, "GC=F", timeframe),
-        fetch_binance_candles(session, "PAXGUSDT", timeframe, market="futures", limit=220),
+        fetch_binance_candles(session, "PAXGUSDT", timeframe, market="futures", limit=500),
     )
     gc_candles = gc_res.get("candles") or []
     # Prefer real Gold GC=F candles if fresh within last 2 hours (active Forex/COMEX week)

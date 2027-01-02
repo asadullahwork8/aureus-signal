@@ -253,6 +253,37 @@ async def fetch_forexfactory_calendar(session: aiohttp.ClientSession) -> List[Di
     return events
 
 
+COIN_FULL_NAMES = {
+    "BTC": "Bitcoin BTC",
+    "ETH": "Ethereum ETH",
+    "ETC": "Ethereum Classic ETC",
+    "SOL": "Solana SOL",
+    "XRP": "XRP Ripple",
+    "BNB": "BNB Binance Coin",
+    "ADA": "Cardano ADA",
+    "DOGE": "Dogecoin DOGE",
+    "AVAX": "Avalanche AVAX",
+    "LINK": "Chainlink LINK",
+    "DOT": "Polkadot DOT",
+    "MATIC": "Polygon MATIC",
+    "POL": "Polygon POL",
+    "LTC": "Litecoin LTC",
+    "BCH": "Bitcoin Cash BCH",
+    "NEAR": "NEAR Protocol",
+    "SUI": "Sui crypto",
+    "APT": "Aptos APT",
+    "ARB": "Arbitrum ARB",
+    "OP": "Optimism OP",
+    "TON": "Toncoin TON",
+    "TRX": "TRON TRX",
+    "ATOM": "Cosmos ATOM",
+    "FIL": "Filecoin FIL",
+    "INJ": "Injective INJ",
+    "PEPE": "Pepe coin",
+    "SHIB": "Shiba Inu SHIB",
+}
+
+
 async def fetch_asset_news(session: aiohttp.ClientSession, symbol: str = "GOLD") -> Dict[str, Any]:
     sym_upper = symbol.upper()
     is_gold = sym_upper in ("GOLD", "XAUUSD", "PAXGUSDT", "XAUTUSDT", "GC=F")
@@ -266,17 +297,22 @@ async def fetch_asset_news(session: aiohttp.ClientSession, symbol: str = "GOLD")
         ]
     else:
         base = sym_upper.replace("USDT", "").replace("USD", "")
+        coin_query = COIN_FULL_NAMES.get(base, f"{base} crypto")
         rss_urls = [
-            (f"https://news.google.com/rss/search?q={urllib.parse.quote(f'{base} crypto price analysis news')}&hl=en-US&gl=US&ceid=US:en", "Google News"),
-            (f"https://news.google.com/rss/search?q={urllib.parse.quote(f'{base} binance bybit futures market')}&hl=en-US&gl=US&ceid=US:en", "Google News"),
-            (f"https://news.google.com/rss/search?q={urllib.parse.quote(f'site:forexfactory.com {base} OR crypto OR USD')}&hl=en-US&gl=US&ceid=US:en", "Forex Factory"),
+            (f"https://news.google.com/rss/search?q={urllib.parse.quote(f'{coin_query} price analysis news')}&hl=en-US&gl=US&ceid=US:en", "Google News"),
+            (f"https://news.google.com/rss/search?q={urllib.parse.quote(f'{coin_query} market trading forecast')}&hl=en-US&gl=US&ceid=US:en", "Google News"),
+            (f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={base}-USD&region=US&lang=en-US", "Yahoo Finance"),
         ]
 
     rss_tasks = [_fetch_rss(session, url, src) for url, src in rss_urls]
-    ff_task = fetch_forexfactory_calendar(session)
-    all_res = await asyncio.gather(*rss_tasks, ff_task)
-    rss_batches = all_res[:-1]
-    ff_calendar = all_res[-1]
+    if is_gold:
+        ff_task = fetch_forexfactory_calendar(session)
+        all_res = await asyncio.gather(*rss_tasks, ff_task)
+        rss_batches = all_res[:-1]
+        ff_calendar = all_res[-1]
+    else:
+        rss_batches = await asyncio.gather(*rss_tasks)
+        ff_calendar = []
 
     seen_titles = set()
     articles: List[Dict[str, Any]] = []

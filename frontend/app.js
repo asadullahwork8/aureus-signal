@@ -1,24 +1,75 @@
 /* AUREUS Signal Intelligence Dashboard - Frontend Logic */
 
 const DEFAULT_WATCHLIST = ["GOLD", "BTCUSDT", "ETHUSDT", "SOLUSDT"];
+const WATCHLIST_KEY_V2 = "aureus_watchlist_v2";
+const WATCHLIST_REMOVED_KEY_V2 = "aureus_watchlist_removed_v2";
+const ACTIVE_VIEW_KEY = "aureus_active_view_v1";
+
+function loadActiveView(wl) {
+  try {
+    const raw = JSON.parse(localStorage.getItem(ACTIVE_VIEW_KEY) || "null");
+    if (raw && typeof raw === "object" && raw.asset) {
+      let asset = String(raw.asset).toUpperCase().trim();
+      if (!wl.includes(asset)) {
+        wl.push(asset);
+      }
+      let exchange = String(raw.exchange || (asset === "GOLD" ? "spot_xau" : "binance")).toLowerCase();
+      if (asset !== "GOLD" && ["spot_xau", "gold_fiat", "bybit_xaut"].includes(exchange)) {
+        exchange = "binance";
+      }
+      const market = raw.market === "spot" ? "spot" : "futures";
+      const mode = raw.mode === "swing" ? "swing" : "intraday";
+      const validTfs = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"];
+      const timeframe = validTfs.includes(raw.timeframe) ? raw.timeframe : (mode === "intraday" ? "15m" : "4h");
+      return { asset, exchange, market, mode, timeframe };
+    }
+  } catch (_) {}
+  const first = wl[0] || "GOLD";
+  return {
+    asset: first,
+    exchange: first === "GOLD" ? "spot_xau" : "binance",
+    market: "futures",
+    mode: "intraday",
+    timeframe: "15m",
+  };
+}
+
+function saveActiveView() {
+  try {
+    localStorage.setItem(ACTIVE_VIEW_KEY, JSON.stringify({
+      asset: state.asset,
+      exchange: state.exchange,
+      market: state.market,
+      mode: state.mode,
+      timeframe: state.timeframe,
+    }));
+  } catch (_) {}
+}
+
+const _initWatchlist = loadWatchlist();
+const _initView = loadActiveView(_initWatchlist);
 
 const state = {
-  asset: "GOLD",
-  exchange: "spot_xau",
-  market: "futures",
-  mode: "intraday",
-  timeframe: "15m",
+  asset: _initView.asset,
+  exchange: _initView.exchange,
+  market: _initView.market,
+  mode: _initView.mode,
+  timeframe: _initView.timeframe,
   activeSignalTab: "primary", // "primary" | "alternate" | "all" | "hittps" | "bydate" | "trends"
   selectedSignalId: null,     // user-picked signal ID
-  selectedDateIso: null,      // active date tab in "History / Date" view (machine local date!)
+  selectedDateIso: "ALL",     // "ALL" or specific machine local YYYY-MM-DD in "History / Date" view
   historyFilter: "ALL",       // "ALL" | "HITS" | "FAILED" | "ACTIVE"
   calcSide: "SELL",
   newsFilter: "ALL",
-  watchlist: loadWatchlist(),
+  watchlist: _initWatchlist,
   data: null,
   customEval: null,
 };
 window.state = state;
+
+let dashboardFetchSeq = 0;
+let livePollSeq = 0;
+let liveSlBreachStreak = {};
 
 // ---- MACHINE LOCAL TIME FORMATTERS (NEVER SERVER UTC!) ----
 function toEpochMs(ts) {
@@ -199,52 +250,71 @@ window.getActiveLockedPlan = () => {
 
 function updateLiveSharedProgress(livePrice) {
   const a = state.data?.analysis;
+  // Guard: never apply a tick from another asset or while switching coins!
+  if (!a || state.data?.query?.asset !== state.asset) return;
   const sig = getSharedOfficialSignal(a);
   if (!livePrice || !sig || !sig.plan) return;
   const plan = sig.plan;
+  const p = Number(livePrice);
+  if (!p || Number.isNaN(p) || !plan.entry_mid) return;
+  // Sanity guard: reject cross-asset stale prices (>35% away from active coin entry)
+  if (Math.abs(p - plan.entry_mid) / Math.max(plan.entry_mid, 1e-6) > 0.35) return;
+
   const prog = sig.progress || (sig.progress = { entryHit: false, tp1Hit: false, tp2Hit: false, tp3Hit: false, tp4Hit: false, slHit: false, failed: false, status: "ACTIVE" });
   const lc = sig.lifecycle || (sig.lifecycle = { given_ts: sig.given_ts || Math.floor(Date.now() / 1000) });
   if (prog.status === "COMPLETED" || prog.status === "FAILED" || prog.status === "STOPPED" || prog.status === "BE_CLOSED") return;
 
-  const p = Number(livePrice);
   const nowSec = Math.floor(Date.now() / 1000);
+  const givenTs = Number(lc.given_ts || sig.given_ts || 0);
   const isBuy = plan.side === "BUY";
   let changed = false;
 
-  // Track exact machine time when Entry Zone hits
+  // 1. Track exact real-time machine timestamp when Entry Zone is reached
   if (!prog.entryHit && Array.isArray(plan.entry_zone)) {
     const [ezLo, ezHi] = [Math.min(...plan.entry_zone), Math.max(...plan.entry_zone)];
     if (p >= ezLo && p <= ezHi) {
       prog.entryHit = true;
       lc.entry_hit_ts = nowSec;
+      liveSlBreachStreak[sig.signal_id] = 0;
       changed = true;
     }
   }
 
-  if (!prog.tp1Hit && (isBuy ? p <= plan.stop_loss : p >= plan.stop_loss)) {
-    prog.slHit = true;
-    prog.failed = true;
-    prog.status = "FAILED";
-    lc.sl_hit_ts = nowSec;
-    sig.failed = true;
-    if (!sig.failure_analysis) {
-      sig.failure_analysis = {
-        code: "LIVE_SL_HIT",
-        title: "Stop-Loss Hit Before TP1",
-        reason: `Live price reached Stop-Loss ($${fmtPrice(plan.stop_loss, state.data?.analysis?.price_decimals ?? 2)}) before TP1 — marked FAILED in history.`,
-        adaptation: "AI SL learner will incorporate this stop-out on next candle close.",
-      };
-    }
-    changed = true;
-  } else {
-    if (!prog.tp1Hit && (isBuy ? p >= plan.tp1 : p <= plan.tp1)) { prog.tp1Hit = true; lc.tp1_hit_ts = nowSec; changed = true; }
-    if (!prog.tp2Hit && (isBuy ? p >= plan.tp2 : p <= plan.tp2)) { prog.tp2Hit = true; lc.tp2_hit_ts = nowSec; changed = true; }
-    if (!prog.tp3Hit && (isBuy ? p >= plan.tp3 : p <= plan.tp3)) { prog.tp3Hit = true; lc.tp3_hit_ts = nowSec; changed = true; }
-    if (plan.tp4 && !prog.tp4Hit && (isBuy ? p >= plan.tp4 : p <= plan.tp4)) {
-      prog.tp4Hit = true;
-      lc.tp4_hit_ts = nowSec;
-      prog.status = "COMPLETED";
+  // 2. Real-time SL check:
+  //    - NEVER fail before Entry is actually hit!
+  //    - NEVER fail on equal price (p == stop_loss) or at the instant the signal is given!
+  //    - Require STRICT real-time breach past SL sustained across 2 consecutive ticks & >10s after signal issue!
+  const strictlyPastSl = isBuy ? (p < plan.stop_loss) : (p > plan.stop_loss);
+  if (prog.entryHit && !prog.tp1Hit && strictlyPastSl && (nowSec - givenTs) >= 10) {
+    liveSlBreachStreak[sig.signal_id] = (liveSlBreachStreak[sig.signal_id] || 0) + 1;
+    if (liveSlBreachStreak[sig.signal_id] >= 2) {
+      prog.slHit = true;
+      prog.failed = true;
+      prog.status = "FAILED";
+      lc.sl_hit_ts = nowSec;
+      sig.failed = true;
+      if (!sig.failure_analysis) {
+        sig.failure_analysis = {
+          code: "LIVE_SL_HIT",
+          title: "Stop-Loss Breached in Real-Time",
+          reason: `Real-time price broke strictly past Stop-Loss ($${fmtPrice(plan.stop_loss, a.price_decimals ?? 2)}) after Entry before TP1 — marked FAILED in history.`,
+          adaptation: "AI SL learner will incorporate this stop-out on next candle close.",
+        };
+      }
       changed = true;
+    }
+  } else {
+    liveSlBreachStreak[sig.signal_id] = 0;
+    if (prog.entryHit) {
+      if (!prog.tp1Hit && (isBuy ? p >= plan.tp1 : p <= plan.tp1)) { prog.tp1Hit = true; lc.tp1_hit_ts = nowSec; changed = true; }
+      if (!prog.tp2Hit && (isBuy ? p >= plan.tp2 : p <= plan.tp2)) { prog.tp2Hit = true; lc.tp2_hit_ts = nowSec; changed = true; }
+      if (!prog.tp3Hit && (isBuy ? p >= plan.tp3 : p <= plan.tp3)) { prog.tp3Hit = true; lc.tp3_hit_ts = nowSec; changed = true; }
+      if (plan.tp4 && !prog.tp4Hit && (isBuy ? p >= plan.tp4 : p <= plan.tp4)) {
+        prog.tp4Hit = true;
+        lc.tp4_hit_ts = nowSec;
+        prog.status = "COMPLETED";
+        changed = true;
+      }
     }
   }
 
@@ -281,9 +351,6 @@ let prevSpotGold = null;
 let prevBinanceLive = null;
 let prevBybitLive = null;
 let liveSpotGoldPrice = null;
-
-const WATCHLIST_KEY_V2 = "aureus_watchlist_v2";
-const WATCHLIST_REMOVED_KEY_V2 = "aureus_watchlist_removed_v2";
 
 function loadRemovedWatchlist() {
   try {
@@ -507,24 +574,34 @@ function updateLiveBanner(spotGold, tickers, serverTimeUtc) {
     }
   }
 
-  if (spotGold && spotGold.available) {
-    const mktEl = document.getElementById("forexMarketStatus");
+  const mktEl = document.getElementById("forexMarketStatus");
+  if (!isGold) {
+    if (mktEl) {
+      mktEl.textContent = "24/7 LIVE";
+      mktEl.className = "market-status-pill open";
+    }
+    if (bTick) {
+      document.getElementById("liveBidAsk").textContent =
+        `${state.asset} · 24h High: $${fmtPrice(bTick.high24h, dec)} · Low: $${fmtPrice(bTick.low24h, dec)} · Vol: ${fmtCompactUsd(bTick.turnover24h)}`;
+    } else if (byTick) {
+      document.getElementById("liveBidAsk").textContent =
+        `${state.asset} · 24h High: $${fmtPrice(byTick.high24h, dec)} · Low: $${fmtPrice(byTick.low24h, dec)} · Vol: ${fmtCompactUsd(byTick.turnover24h)}`;
+    }
+  } else if (spotGold && spotGold.available) {
     const isOpen = spotGold.forex_market_status === "OPEN";
-    mktEl.textContent = spotGold.forex_market_status || "LIVE";
-    mktEl.className = `market-status-pill ${isOpen ? "open" : "closed"}`;
-
-    if (isGold && spotGold.bid && spotGold.ask) {
+    if (mktEl) {
+      mktEl.textContent = spotGold.forex_market_status || "LIVE";
+      mktEl.className = `market-status-pill ${isOpen ? "open" : "closed"}`;
+    }
+    if (spotGold.bid && spotGold.ask) {
       document.getElementById("liveBidAsk").textContent =
         `XAU/USD Bid: $${fmtPrice(spotGold.bid, 2)} · Ask: $${fmtPrice(spotGold.ask, 2)} · Spread: $${fmtPrice(spotGold.spread, 2)} (${spotGold.source})`;
-    } else if (!isGold && bTick) {
-      document.getElementById("liveBidAsk").textContent =
-        `24h High: $${fmtPrice(bTick.high24h, dec)} · Low: $${fmtPrice(bTick.low24h, dec)} · Vol: ${fmtCompactUsd(bTick.turnover24h)}`;
     }
   }
 
   // 2. Binance Live Chip
   if (bTick && bTick.last) {
-    document.getElementById("liveBinanceSym").textContent = bTick.symbol || "PAXG/USDT";
+    document.getElementById("liveBinanceSym").textContent = bTick.symbol || (isGold ? "PAXG/USDT" : state.asset);
     const bEl = document.getElementById("liveBinancePrice");
     bEl.textContent = `$${fmtPrice(bTick.last, dec)}`;
     flashEl(bEl, bTick.last, prevBinanceLive);
@@ -535,11 +612,15 @@ function updateLiveBanner(spotGold, tickers, serverTimeUtc) {
     } else {
       document.getElementById("liveBinanceDiff").textContent = `24h: ${bTick.change24h_pct >= 0 ? "+" : ""}${bTick.change24h_pct}%`;
     }
+  } else if (!isGold) {
+    document.getElementById("liveBinanceSym").textContent = state.asset;
+    document.getElementById("liveBinancePrice").textContent = "--";
+    document.getElementById("liveBinanceDiff").textContent = "Binance feed loading";
   }
 
   // 3. Bybit Live Chip
   if (byTick && byTick.last) {
-    document.getElementById("liveBybitSym").textContent = byTick.symbol || "XAUT/USDT";
+    document.getElementById("liveBybitSym").textContent = byTick.symbol || (isGold ? "XAUT/USDT" : state.asset);
     const byEl = document.getElementById("liveBybitPrice");
     byEl.textContent = `$${fmtPrice(byTick.last, dec)}`;
     flashEl(byEl, byTick.last, prevBybitLive);
@@ -550,17 +631,38 @@ function updateLiveBanner(spotGold, tickers, serverTimeUtc) {
     } else {
       document.getElementById("liveBybitDiff").textContent = `24h: ${byTick.change24h_pct >= 0 ? "+" : ""}${byTick.change24h_pct}%`;
     }
+  } else if (!isGold) {
+    document.getElementById("liveBybitSym").textContent = state.asset;
+    document.getElementById("liveBybitPrice").textContent = "--";
+    document.getElementById("liveBybitDiff").textContent = "Bybit feed loading";
   }
 
-  // 4. COMEX Futures Benchmark Chip
-  const gf = state.data?.macro?.gold_fiat;
-  if (gf && gf.available) {
-    document.getElementById("liveComexPrice").textContent = `$${fmtPrice(gf.price, 2)}`;
-    if (liveSpotGoldPrice) {
-      const basis = gf.price - liveSpotGoldPrice;
-      document.getElementById("liveComexDiff").textContent = `Basis vs Spot: ${basis >= 0 ? "+" : ""}$${basis.toFixed(2)}`;
+  // 4. Chip #3: COMEX Futures (GC=F) ONLY for GOLD; for other coins show strictly that coin's 24H Range & Volume!
+  const comexNameEl = document.getElementById("liveComexName");
+  const comexBadgeEl = document.getElementById("liveComexBadge");
+  if (isGold) {
+    if (comexNameEl) comexNameEl.textContent = "COMEX Futures (GC=F)";
+    if (comexBadgeEl) comexBadgeEl.textContent = "FUTURES";
+    const gf = state.data?.macro?.gold_fiat;
+    if (gf && gf.available) {
+      document.getElementById("liveComexPrice").textContent = `$${fmtPrice(gf.price, 2)}`;
+      if (liveSpotGoldPrice) {
+        const basis = gf.price - liveSpotGoldPrice;
+        document.getElementById("liveComexDiff").textContent = `Basis vs Spot: ${basis >= 0 ? "+" : ""}$${basis.toFixed(2)}`;
+      } else {
+        document.getElementById("liveComexDiff").textContent = `As of ${gf.as_of}`;
+      }
+    }
+  } else {
+    const refTick = bTick || byTick;
+    if (comexNameEl) comexNameEl.textContent = `${state.asset} 24H Range`;
+    if (comexBadgeEl) comexBadgeEl.textContent = "24H VOL";
+    if (refTick && refTick.high24h && refTick.low24h) {
+      document.getElementById("liveComexPrice").textContent = `$${fmtPrice(refTick.low24h, dec)}–$${fmtPrice(refTick.high24h, dec)}`;
+      document.getElementById("liveComexDiff").textContent = `24h Vol: ${fmtCompactUsd(refTick.turnover24h)}`;
     } else {
-      document.getElementById("liveComexDiff").textContent = `As of ${gf.as_of}`;
+      document.getElementById("liveComexPrice").textContent = "--";
+      document.getElementById("liveComexDiff").textContent = `${state.asset} 24h range`;
     }
   }
 }
@@ -570,7 +672,8 @@ function connectBinanceWebSocket() {
     try { binanceWs.close(); } catch (_) {}
     binanceWs = null;
   }
-  const sym = (state.asset === "GOLD" ? "PAXGUSDT" : state.asset).toLowerCase();
+  const boundAsset = state.asset;
+  const sym = (boundAsset === "GOLD" ? "PAXGUSDT" : boundAsset).toLowerCase();
   const wsUrl = state.market === "futures"
     ? `wss://fstream.binance.com/ws/${sym}@aggTrade`
     : `wss://stream.binance.com:9443/ws/${sym}@aggTrade`;
@@ -579,12 +682,15 @@ function connectBinanceWebSocket() {
   wsTag.textContent = "CONNECTING";
 
   try {
-    binanceWs = new WebSocket(wsUrl);
-    binanceWs.onopen = () => {
+    const ws = new WebSocket(wsUrl);
+    binanceWs = ws;
+    ws.onopen = () => {
+      if (state.asset !== boundAsset || binanceWs !== ws) return;
       wsTag.textContent = "LIVE WS";
       wsTag.className = "ws-tag";
     };
-    binanceWs.onmessage = (evt) => {
+    ws.onmessage = (evt) => {
+      if (state.asset !== boundAsset || binanceWs !== ws) return;
       try {
         const msg = JSON.parse(evt.data);
         const price = parseFloat(msg.p);
@@ -638,10 +744,14 @@ function connectBinanceWebSocket() {
 }
 
 async function pollLivePrice() {
+  const reqAsset = state.asset;
+  const seq = ++livePollSeq;
   try {
-    const res = await fetch(`/api/live-price?asset=${encodeURIComponent(state.asset)}`);
+    const res = await fetch(`/api/live-price?asset=${encodeURIComponent(reqAsset)}`);
     if (!res.ok) return;
     const data = await res.json();
+    // Ignore stale response if user switched coins while request was in flight!
+    if (seq !== livePollSeq || reqAsset !== state.asset) return;
     updateLiveBanner(data.spot_gold, data.tickers, data.server_time_utc);
   } catch (_) {}
 }
@@ -962,6 +1072,28 @@ function updateExchangeOptionsForAsset() {
   sel.value = state.exchange;
 }
 
+function switchActiveAsset(sym) {
+  state.asset = sym;
+  state.selectedSignalId = null;
+  state.selectedDateIso = "ALL";
+  hasFittedCurrentView = false;
+  state.customEval = null;
+  prevSpotGold = null;
+  prevBinanceLive = null;
+  prevBybitLive = null;
+  liveSpotGoldPrice = null;
+  liveSlBreachStreak = {};
+  if (binanceWs) {
+    try { binanceWs.close(); } catch (_) {}
+    binanceWs = null;
+  }
+  document.getElementById("customResult")?.classList.add("hidden");
+  updateExchangeOptionsForAsset();
+  saveActiveView();
+  renderWatchlist();
+  fetchDashboard(true);
+}
+
 function renderWatchlist() {
   const wrap = document.getElementById("watchlistPills");
   wrap.innerHTML = "";
@@ -983,21 +1115,13 @@ function renderWatchlist() {
           saveRemovedWatchlist(rem);
         }
         if (state.asset === sym) {
-          state.asset = state.watchlist[0] || "GOLD";
-          hasFittedCurrentView = false;
+          switchActiveAsset(state.watchlist[0] || "GOLD");
+        } else {
+          renderWatchlist();
         }
-        updateExchangeOptionsForAsset();
-        renderWatchlist();
-        fetchDashboard();
         return;
       }
-      state.asset = sym;
-      hasFittedCurrentView = false;
-      state.customEval = null;
-      document.getElementById("customResult").classList.add("hidden");
-      updateExchangeOptionsForAsset();
-      renderWatchlist();
-      fetchDashboard();
+      switchActiveAsset(sym);
     });
     wrap.appendChild(btn);
   });
@@ -1005,32 +1129,56 @@ function renderWatchlist() {
 
 function renderKpis(payload) {
   const { tickers, macro, news, analysis } = payload;
+  const isGold = state.asset === "GOLD";
   const dec = analysis?.price_decimals ?? 2;
 
-  // 1. Live Spot Gold (XAU/USD) in KPI Card 1 (clearer than static GC=F)
-  const sg = macro?.spot_gold || {};
-  const gf = macro?.gold_fiat || {};
-  if (sg.available && sg.price) {
-    document.getElementById("kpiFiatPrice").textContent = `$${fmtPrice(sg.price, 2)}`;
-    const gfTag = document.getElementById("kpiFiatTrend");
-    gfTag.textContent = sg.forex_market_status === "OPEN" ? "LIVE SPOT" : "PRE-OPEN";
-    gfTag.className = `tag ${sg.forex_market_status === "OPEN" ? "tag-green" : "tag-gold"}`;
-    document.getElementById("kpiFiatSub").textContent = gf.available
-      ? `COMEX GC=F: $${fmtPrice(gf.price, 2)} (${gf.change_pct >= 0 ? "+" : ""}${gf.change_pct}%)`
-      : `Spot XAU/USD (${sg.source})`;
-  } else {
-    document.getElementById("kpiFiatPrice").textContent = gf.available ? `$${fmtPrice(gf.price, 2)}` : "--";
-    const gfTag = document.getElementById("kpiFiatTrend");
-    gfTag.textContent = gf.available ? `${gf.change_pct >= 0 ? "+" : ""}${gf.change_pct}%` : "N/A";
-    gfTag.className = `tag ${gf.change_pct >= 0 ? "tag-green" : "tag-red"}`;
-    document.getElementById("kpiFiatSub").textContent = gf.available ? `30D: $${fmtPrice(gf.low_30d, 0)}–$${fmtPrice(gf.high_30d, 0)} (${gf.as_of})` : "COMEX Benchmark";
-  }
-
-  // 2. Binance
   const bSpot = tickers?.binance_spot;
   const bFut = tickers?.binance_futures;
   const bMain = state.market === "futures" && bFut ? bFut : (bSpot || bFut);
-  document.getElementById("kpiBinanceTitle").textContent = `Binance ${bMain?.symbol || ""}`;
+  const byFut = isGold && state.exchange === "bybit_xaut" && tickers?.bybit_xaut_futures
+    ? tickers.bybit_xaut_futures
+    : (tickers?.bybit_futures || (isGold ? tickers?.bybit_xaut_futures : null) || tickers?.bybit_spot);
+
+  // Card 1: Spot Gold (XAU/USD) for GOLD; Coin Live Price & 24H Range for crypto coins!
+  const kpi1Title = document.getElementById("kpiCard1Title");
+  if (isGold) {
+    if (kpi1Title) kpi1Title.textContent = "Spot Gold (XAU/USD)";
+    const sg = macro?.spot_gold || {};
+    const gf = macro?.gold_fiat || {};
+    if (sg.available && sg.price) {
+      document.getElementById("kpiFiatPrice").textContent = `$${fmtPrice(sg.price, 2)}`;
+      const gfTag = document.getElementById("kpiFiatTrend");
+      gfTag.textContent = sg.forex_market_status === "OPEN" ? "LIVE SPOT" : "PRE-OPEN";
+      gfTag.className = `tag ${sg.forex_market_status === "OPEN" ? "tag-green" : "tag-gold"}`;
+      document.getElementById("kpiFiatSub").textContent = gf.available
+        ? `COMEX GC=F: $${fmtPrice(gf.price, 2)} (${gf.change_pct >= 0 ? "+" : ""}${gf.change_pct}%)`
+        : `Spot XAU/USD (${sg.source})`;
+    } else {
+      document.getElementById("kpiFiatPrice").textContent = gf.available ? `$${fmtPrice(gf.price, 2)}` : "--";
+      const gfTag = document.getElementById("kpiFiatTrend");
+      gfTag.textContent = gf.available ? `${gf.change_pct >= 0 ? "+" : ""}${gf.change_pct}%` : "N/A";
+      gfTag.className = `tag ${gf.change_pct >= 0 ? "tag-green" : "tag-red"}`;
+      document.getElementById("kpiFiatSub").textContent = gf.available ? `30D: $${fmtPrice(gf.low_30d, 0)}–$${fmtPrice(gf.high_30d, 0)} (${gf.as_of})` : "COMEX Benchmark";
+    }
+  } else {
+    const refT = bMain || byFut;
+    if (kpi1Title) kpi1Title.textContent = `${state.asset} Live Price`;
+    document.getElementById("kpiFiatPrice").textContent = refT?.last ? `$${fmtPrice(refT.last, dec)}` : `$${fmtPrice(analysis?.current_price, dec)}`;
+    const gfTag = document.getElementById("kpiFiatTrend");
+    if (refT && refT.change24h_pct !== null && refT.change24h_pct !== undefined) {
+      gfTag.textContent = `${refT.change24h_pct >= 0 ? "+" : ""}${refT.change24h_pct}%`;
+      gfTag.className = `tag ${refT.change24h_pct >= 0 ? "tag-green" : "tag-red"}`;
+    } else {
+      gfTag.textContent = "24/7 LIVE";
+      gfTag.className = "tag tag-cyan";
+    }
+    document.getElementById("kpiFiatSub").textContent = refT?.high24h
+      ? `24h: $${fmtPrice(refT.low24h, dec)}–$${fmtPrice(refT.high24h, dec)}`
+      : `${state.asset} ${state.market.toUpperCase()}`;
+  }
+
+  // Card 2: Binance
+  document.getElementById("kpiBinanceTitle").textContent = `Binance ${bMain?.symbol || state.asset}`;
   document.getElementById("kpiBinancePrice").textContent = bMain ? `$${fmtPrice(bMain.last, dec)}` : "N/A";
   const bTag = document.getElementById("kpiBinanceChg");
   if (bMain && bMain.change24h_pct !== null) {
@@ -1043,11 +1191,8 @@ function renderKpis(payload) {
     ? `Fund: ${fmtFunding(bFut.funding_rate)} · OI: ${fmtCompactUsd(bFut.open_interest_usd)}`
     : `24h Vol: ${fmtCompactUsd(bSpot?.turnover24h)}`;
 
-  // 3. Bybit
-  const byFut = state.exchange === "bybit_xaut" && tickers?.bybit_xaut_futures
-    ? tickers.bybit_xaut_futures
-    : (tickers?.bybit_futures || tickers?.bybit_xaut_futures || tickers?.bybit_spot);
-  document.getElementById("kpiBybitTitle").textContent = `Bybit ${byFut?.symbol || ""}`;
+  // Card 3: Bybit
+  document.getElementById("kpiBybitTitle").textContent = `Bybit ${byFut?.symbol || state.asset}`;
   document.getElementById("kpiBybitPrice").textContent = byFut ? `$${fmtPrice(byFut.last, dec)}` : "N/A";
   const byTag = document.getElementById("kpiBybitChg");
   if (byFut && byFut.change24h_pct !== null) {
@@ -1060,23 +1205,58 @@ function renderKpis(payload) {
     ? `Fund: ${fmtFunding(byFut.funding_rate)} · OI: ${fmtCompactUsd(byFut.open_interest_usd)}`
     : `24h Vol: ${fmtCompactUsd(byFut?.turnover24h)}`;
 
-  // 4. DXY
-  const dxy = macro?.dxy || {};
-  document.getElementById("kpiDxyPrice").textContent = dxy.available ? fmtPrice(dxy.price, 2) : "--";
-  const dxyTag = document.getElementById("kpiDxyTrend");
-  dxyTag.textContent = dxy.trend || "--";
-  dxyTag.className = `tag ${dxy.trend === "BULLISH" ? "tag-red" : (dxy.trend === "BEARISH" ? "tag-green" : "tag-gold")}`;
-  document.getElementById("kpiDxySub").textContent = dxy.available
-    ? (dxy.trend === "BULLISH" ? "Strong USD → Bearish Gold" : "Weak USD → Bullish Gold")
-    : "Inverse Gold Driver";
+  // Card 4 & Card 5: DXY / US 10Y ONLY for GOLD; Funding Rate & Open Interest for crypto coins!
+  const kpi4Title = document.getElementById("kpiCard4Title");
+  const kpi5Title = document.getElementById("kpiCard5Title");
+  const kpi6Title = document.getElementById("kpiCard6Title");
+  if (isGold) {
+    if (kpi4Title) kpi4Title.textContent = "US Dollar (DXY)";
+    if (kpi5Title) kpi5Title.textContent = "US 10Y Yield";
+    if (kpi6Title) kpi6Title.textContent = "Gold News Pulse";
 
-  // 5. US 10Y
-  const tnx = macro?.us10y || {};
-  document.getElementById("kpiTnxPrice").textContent = tnx.available ? `${fmtPrice(tnx.price, 2)}%` : "--";
-  const tnxTag = document.getElementById("kpiTnxTrend");
-  tnxTag.textContent = tnx.available ? (tnx.price >= 4.75 ? "HIGH" : tnx.trend) : "--";
-  tnxTag.className = `tag ${tnx.price >= 4.75 ? "tag-red" : "tag-gold"}`;
-  document.getElementById("kpiTnxSub").textContent = tnx.available ? `30D Range: ${fmtPrice(tnx.low_30d, 2)}%–${fmtPrice(tnx.high_30d, 2)}%` : "Rate Pressure";
+    const dxy = macro?.dxy || {};
+    document.getElementById("kpiDxyPrice").textContent = dxy.available ? fmtPrice(dxy.price, 2) : "--";
+    const dxyTag = document.getElementById("kpiDxyTrend");
+    dxyTag.textContent = dxy.trend || "--";
+    dxyTag.className = `tag ${dxy.trend === "BULLISH" ? "tag-red" : (dxy.trend === "BEARISH" ? "tag-green" : "tag-gold")}`;
+    document.getElementById("kpiDxySub").textContent = dxy.available
+      ? (dxy.trend === "BULLISH" ? "Strong USD → Bearish Gold" : "Weak USD → Bullish Gold")
+      : "Inverse Gold Driver";
+
+    const tnx = macro?.us10y || {};
+    document.getElementById("kpiTnxPrice").textContent = tnx.available ? `${fmtPrice(tnx.price, 2)}%` : "--";
+    const tnxTag = document.getElementById("kpiTnxTrend");
+    tnxTag.textContent = tnx.available ? (tnx.price >= 4.75 ? "HIGH" : tnx.trend) : "--";
+    tnxTag.className = `tag ${tnx.price >= 4.75 ? "tag-red" : "tag-gold"}`;
+    document.getElementById("kpiTnxSub").textContent = tnx.available ? `30D Range: ${fmtPrice(tnx.low_30d, 2)}%–${fmtPrice(tnx.high_30d, 2)}%` : "Rate Pressure";
+  } else {
+    if (kpi4Title) kpi4Title.textContent = `${state.asset} Funding`;
+    if (kpi5Title) kpi5Title.textContent = `${state.asset} Open Interest`;
+    if (kpi6Title) kpi6Title.textContent = `${state.asset} News Pulse`;
+
+    const fr = bFut?.funding_rate ?? byFut?.funding_rate;
+    document.getElementById("kpiDxyPrice").textContent = fr !== null && fr !== undefined ? fmtFunding(fr) : "N/A";
+    const dxyTag = document.getElementById("kpiDxyTrend");
+    if (fr !== null && fr !== undefined) {
+      const frLbl = fr > 0.0003 ? "LONG CROWDED" : (fr < -0.0003 ? "SHORT CROWDED" : "BALANCED");
+      dxyTag.textContent = frLbl;
+      dxyTag.className = `tag ${fr > 0.0003 ? "tag-red" : (fr < -0.0003 ? "tag-green" : "tag-gold")}`;
+      const apr = (fr * 3 * 365 * 100).toFixed(1);
+      document.getElementById("kpiDxySub").textContent = `Annualized Perp Rate: ${apr >= 0 ? "+" : ""}${apr}%`;
+    } else {
+      dxyTag.textContent = "SPOT";
+      dxyTag.className = "tag tag-gold";
+      document.getElementById("kpiDxySub").textContent = `${state.asset} Perpetual Funding`;
+    }
+
+    const totalOi = (bFut?.open_interest_usd || 0) + (byFut?.open_interest_usd || 0);
+    const totalVol = (bMain?.turnover24h || 0) + (byFut?.turnover24h || 0);
+    document.getElementById("kpiTnxPrice").textContent = totalOi > 0 ? fmtCompactUsd(totalOi) : fmtCompactUsd(totalVol);
+    const tnxTag = document.getElementById("kpiTnxTrend");
+    tnxTag.textContent = totalOi > 0 ? "BINANCE+BYBIT" : "24H TURNOVER";
+    tnxTag.className = "tag tag-cyan";
+    document.getElementById("kpiTnxSub").textContent = `Combined 24h Vol: ${fmtCompactUsd(totalVol)}`;
+  }
 
   // 6. News Sentiment
   const ns = news?.sentiment_score ?? 0;
@@ -1807,18 +1987,30 @@ function renderByDateTab(a) {
     return;
   }
 
+  const allSorted = [...pool].sort((x, y) => (y.given_ts || 0) - (x.given_ts || 0));
   const byLocalDate = {};
-  pool.forEach((s) => {
+  allSorted.forEach((s) => {
     const iso = getMachineDateIso(s.given_ts || s.locked_timestamp);
     if (!byLocalDate[iso]) byLocalDate[iso] = [];
     byLocalDate[iso].push(s);
   });
 
-  const groups = Object.keys(byLocalDate)
-    .sort((x, y) => (x < y ? 1 : -1))
-    .slice(0, 12)
-    .map((iso) => {
-      const sigs = byLocalDate[iso].sort((x, y) => (y.given_ts || 0) - (x.given_ts || 0));
+  const dateKeys = Object.keys(byLocalDate).sort((x, y) => (x < y ? 1 : -1));
+  const allGroup = {
+    date_iso: "ALL",
+    date_label: `All History (${dateKeys.length}d)`,
+    count: allSorted.length,
+    hit_count: allSorted.filter((x) => getTpHitCount(x) >= 1).length,
+    top3_count: allSorted.filter((x) => getTpHitCount(x) >= 3).length,
+    failed_count: allSorted.filter((x) => x.failed || x.progress?.slHit || x.progress?.status === "FAILED").length,
+    signals: allSorted,
+  };
+
+  // Show ALL dates across the full history (NOT capped to 2 days or 12 dates!)
+  const groups = [
+    allGroup,
+    ...dateKeys.map((iso) => {
+      const sigs = byLocalDate[iso];
       return {
         date_iso: iso,
         date_label: getMachineDateLabel(iso),
@@ -1828,10 +2020,11 @@ function renderByDateTab(a) {
         failed_count: sigs.filter((x) => x.failed || x.progress?.slHit || x.progress?.status === "FAILED").length,
         signals: sigs,
       };
-    });
+    }),
+  ];
 
   if (!state.selectedDateIso || !groups.some((g) => g.date_iso === state.selectedDateIso)) {
-    state.selectedDateIso = groups[0].date_iso;
+    state.selectedDateIso = "ALL";
   }
 
   tabsEl.innerHTML = groups.map((g) => `
@@ -2119,30 +2312,48 @@ function renderPatternAndOutlook(a) {
 }
 
 function renderNews(news) {
+  const isGold = state.asset === "GOLD";
+  const titleEl = document.getElementById("newsPanelTitle");
+  if (titleEl) {
+    titleEl.innerHTML = isGold
+      ? `&#128240; Forex Factory Calendar &amp; Live Gold News`
+      : `&#128240; Live ${state.asset} Market News &amp; Sentiment`;
+  }
+  const ffBox = document.getElementById("ffCalendarBox");
+  const ffBtn = document.getElementById("ffFilterBtn");
+  if (ffBox) ffBox.classList.toggle("hidden", !isGold);
+  if (ffBtn) ffBtn.classList.toggle("hidden", !isGold);
+  if (!isGold && state.newsFilter === "FF") {
+    state.newsFilter = "ALL";
+    document.querySelectorAll("#newsFilter button").forEach((b) => b.classList.toggle("active", b.dataset.filter === "ALL"));
+  }
+
   const cats = news?.top_catalysts || [];
   document.getElementById("catalystTags").innerHTML = cats.length
     ? cats.map((c) => `<span class="cat-chip">${c}</span>`).join("")
-    : `<span class="cat-chip">LIVE MACRO FEED</span>`;
+    : `<span class="cat-chip">${isGold ? "LIVE MACRO FEED" : `${state.asset} NEWS FEED`}</span>`;
 
-  // Render Forex Factory Economic Calendar
+  // Render Forex Factory Economic Calendar ONLY for GOLD
   const ffWrap = document.getElementById("ffCalendarList");
-  const ffEvents = news?.forexfactory_calendar || [];
-  if (!ffEvents.length) {
-    ffWrap.innerHTML = `<div class="ff-ev Low"><div class="ff-ev-title">Forex Factory calendar refreshing...</div><div class="ff-ev-meta">Cached every 10 minutes to respect Forex Factory limits.</div></div>`;
-  } else {
-    ffWrap.innerHTML = ffEvents.map((ev) => {
-      const impTag = ev.impact === "High" ? "tag-red" : (ev.impact === "Medium" ? "tag-gold" : "");
-      return `
-        <div class="ff-ev ${ev.impact}">
-          <div class="ff-ev-top">
-            <span class="mono">${ev.country} &middot; ${ev.date_pkt}</span>
-            <span class="tag ${impTag}">${ev.impact.toUpperCase()}</span>
+  const ffEvents = isGold ? (news?.forexfactory_calendar || []) : [];
+  if (isGold && ffWrap) {
+    if (!ffEvents.length) {
+      ffWrap.innerHTML = `<div class="ff-ev Low"><div class="ff-ev-title">Forex Factory calendar refreshing...</div><div class="ff-ev-meta">Cached every 10 minutes to respect Forex Factory limits.</div></div>`;
+    } else {
+      ffWrap.innerHTML = ffEvents.map((ev) => {
+        const impTag = ev.impact === "High" ? "tag-red" : (ev.impact === "Medium" ? "tag-gold" : "");
+        return `
+          <div class="ff-ev ${ev.impact}">
+            <div class="ff-ev-top">
+              <span class="mono">${ev.country} &middot; ${ev.date_pkt}</span>
+              <span class="tag ${impTag}">${ev.impact.toUpperCase()}</span>
+            </div>
+            <div class="ff-ev-title">${ev.title}</div>
+            <div class="ff-ev-meta mono">Forecast: ${ev.forecast} &middot; Prev: ${ev.previous}</div>
           </div>
-          <div class="ff-ev-title">${ev.title}</div>
-          <div class="ff-ev-meta mono">Forecast: ${ev.forecast} &middot; Prev: ${ev.previous}</div>
-        </div>
-      `;
-    }).join("");
+        `;
+      }).join("");
+    }
   }
 
   let articles = news?.articles || [];
@@ -2236,11 +2447,13 @@ function renderCustomResult(ev) {
 }
 
 async function fetchDashboard(force = false) {
+  const reqSeq = ++dashboardFetchSeq;
+  const reqAsset = state.asset;
   const icon = document.getElementById("refreshIcon");
   icon.classList.add("spinning");
   try {
     const params = new URLSearchParams({
-      asset: state.asset,
+      asset: reqAsset,
       exchange: state.exchange,
       market: state.market,
       mode: state.mode,
@@ -2249,6 +2462,8 @@ async function fetchDashboard(force = false) {
     });
     const res = await fetch(`/api/dashboard?${params.toString()}`);
     const payload = await res.json();
+    // Ignore stale response if user switched coins while this request was in flight!
+    if (reqSeq !== dashboardFetchSeq || reqAsset !== state.asset) return;
     state.data = payload;
 
     document.getElementById("updatedAt").textContent = `${fmtMachineClock()} Local`;
@@ -2389,6 +2604,7 @@ function setTradingMode(newMode) {
   state.customEval = null;
   document.getElementById("customResult").classList.add("hidden");
   document.getElementById("entryPriceInput").value = "";
+  saveActiveView();
   fetchDashboard();
 }
 
@@ -2406,6 +2622,7 @@ function bindEvents() {
     hasFittedCurrentView = false;
     state.customEval = null;
     document.getElementById("customResult").classList.add("hidden");
+    saveActiveView();
     fetchDashboard();
   });
 
@@ -2415,6 +2632,7 @@ function bindEvents() {
       btn.classList.add("active");
       state.market = btn.dataset.value;
       hasFittedCurrentView = false;
+      saveActiveView();
       fetchDashboard();
     });
   });
@@ -2425,6 +2643,7 @@ function bindEvents() {
       btn.classList.add("active");
       state.timeframe = btn.dataset.value;
       hasFittedCurrentView = false;
+      saveActiveView();
       fetchDashboard();
     });
   });
@@ -2539,13 +2758,7 @@ function bindEvents() {
     const rem = loadRemovedWatchlist().filter((c) => c !== sym);
     saveRemovedWatchlist(rem);
     inp.value = "";
-    state.asset = sym;
-    hasFittedCurrentView = false;
-    state.customEval = null;
-    document.getElementById("customResult").classList.add("hidden");
-    updateExchangeOptionsForAsset();
-    renderWatchlist();
-    fetchDashboard();
+    switchActiveAsset(sym);
   });
 }
 
@@ -2577,10 +2790,24 @@ function bindAccordions() {
   });
 }
 
+function syncToolbarFromState() {
+  document.querySelectorAll("#marketToggle button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.value === state.market);
+  });
+  document.querySelectorAll("#modeToggle button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.value === state.mode);
+  });
+  document.querySelectorAll("#tfToggle button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.value === state.timeframe);
+  });
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   applySavedOverlayCheckboxes();
   initChart();
+  syncToolbarFromState();
   updateExchangeOptionsForAsset();
+  saveActiveView();
   renderWatchlist();
   bindEvents();
   if (window.AureusAlerts) window.AureusAlerts.init();

@@ -2679,6 +2679,12 @@ select:focus, input:focus {
   border: 1px solid rgba(168, 85, 247, 0.42);
 }
 
+.date-subtabs {
+  max-height: 94px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
 /* FOOTER */
 .footer {
   display: flex;

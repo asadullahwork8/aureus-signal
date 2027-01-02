@@ -88,15 +88,18 @@ async def build_dashboard_payload(
             return cached
 
     ex_symbol = _resolve_symbol_for_exchange(asset, exchange)
+    is_gold_req = asset in ("GOLD", "XAUUSD", "PAXGUSDT", "XAUTUSDT", "GC=F")
 
-    # Fetch macro (cached 60s) and news (cached 180s)
+    # Fetch macro (cached 60s, Gold only!) and news (cached 180s)
     macro_key = "macro:global"
-    news_key = f"news:{'GOLD' if asset in ('GOLD', 'XAUUSD', 'PAXGUSDT', 'XAUTUSDT', 'GC=F') else asset}"
+    news_key = f"news:{'GOLD' if is_gold_req else asset}"
 
     macro_cached = None if force else cache_get(macro_key, ttl=60.0)
     news_cached = None if force else cache_get(news_key, ttl=180.0)
 
     async def get_macro():
+        if not is_gold_req:
+            return {}
         if macro_cached is not None:
             return macro_cached
         m = await fetch_macro_snapshot(session)
@@ -117,16 +120,16 @@ async def build_dashboard_payload(
             res = await fetch_yahoo_candles(session, "GC=F", tf)
             return res.get("candles") or []
         elif exchange in ("bybit", "bybit_xaut"):
-            c = await fetch_bybit_candles(session, ex_symbol, tf, market=market, limit=220)
+            c = await fetch_bybit_candles(session, ex_symbol, tf, market=market, limit=500)
             if not c and market == "spot":
-                c = await fetch_bybit_candles(session, ex_symbol, tf, market="futures", limit=220)
+                c = await fetch_bybit_candles(session, ex_symbol, tf, market="futures", limit=500)
             if not c:
-                c = await fetch_binance_candles(session, ex_symbol, tf, market="spot", limit=220)
+                c = await fetch_binance_candles(session, ex_symbol, tf, market="spot", limit=500)
             return c
         else:
-            c = await fetch_binance_candles(session, ex_symbol, tf, market=market, limit=220)
+            c = await fetch_binance_candles(session, ex_symbol, tf, market=market, limit=500)
             if not c and market == "futures":
-                c = await fetch_binance_candles(session, ex_symbol, tf, market="spot", limit=220)
+                c = await fetch_binance_candles(session, ex_symbol, tf, market="spot", limit=500)
             return c
 
     spot_gold_live = await fetch_live_spot_gold(session) if exchange == "spot_xau" else None

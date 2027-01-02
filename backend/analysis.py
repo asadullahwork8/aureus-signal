@@ -790,7 +790,9 @@ def scan_timeframe_signals(
     prior_failures_seen: List[Dict[str, Any]] = []
     today_count = 0
     cooldown_until = 20
-    scan_start = max(20, closed_end - 80)
+    # Scan FULL available history (not just last 80 bars / 2 days!) across days/weeks/months
+    max_bars_scan = 260 if timeframe in ("1m", "5m") else 480
+    scan_start = max(20, closed_end - max_bars_scan)
     i = scan_start
 
     while i < closed_end:
@@ -1183,13 +1185,17 @@ def scan_timeframe_signals(
         }
         ez_lo, ez_hi = min(entry_zone), max(entry_zone)
         done_idx = closed_end
-        entry_bar_idx = i + 1
+        entry_bar_idx = -1
         sl_bar_idx = None
+        # Strict breach buffer: NEVER fail on an equal-price touch (price == SL)!
+        sl_breach_eps = max(atr_i * 0.12, abs(entry_mid - sl) * 0.04)
 
         for j in range(i + 1, n):
             cj = candles[j]
-            hi, lo = cj["high"], cj["low"]
+            hi, lo, cl = cj["high"], cj["low"], cj["close"]
+            is_live_bar = (j == closed_end)
             bar_ts = max(int(cj["time"]), given_ts)
+            bar_close_ts = int(now_utc.timestamp()) if is_live_bar else max(int(cj["time"]) + tf_sec, bar_ts + 1)
 
             # 1. Check when Entry Point hits AFTER the signal was given
             if not prog["entryHit"]:
@@ -1204,16 +1210,26 @@ def scan_timeframe_signals(
                 else:
                     continue
 
-            # 2. Track exact TP1 / TP2 / TP3 / TP4 hit times or SL FAIL time!
+            # 2. Track exact TP1 / TP2 / TP3 / TP4 hit times or REAL-TIME STRICT SL FAIL!
+            #    - NEVER fail instantly on the entry bar from a wick/equal-SL touch!
+            #    - NEVER fail when price merely EQUALS SL (must strictly break past SL or close beyond SL)!
+            same_as_entry = (j == entry_bar_idx)
             if side == "BUY":
-                if not prog["tp1Hit"] and lo <= sl:
-                    prog["slHit"] = True
-                    prog["failed"] = True
-                    prog["status"] = "FAILED"
-                    lifecycle["sl_hit_ts"] = bar_ts
-                    sl_bar_idx = j
-                    done_idx = j
-                    break
+                if not prog["tp1Hit"]:
+                    if same_as_entry:
+                        sl_broken = (not is_live_bar) and (cl < sl - sl_breach_eps * 0.5)
+                    elif is_live_bar:
+                        sl_broken = (cl < sl - sl_breach_eps)
+                    else:
+                        sl_broken = (cl < sl) or (lo < sl - sl_breach_eps)
+                    if sl_broken:
+                        prog["slHit"] = True
+                        prog["failed"] = True
+                        prog["status"] = "FAILED"
+                        lifecycle["sl_hit_ts"] = max(bar_close_ts, (lifecycle["entry_hit_ts"] or given_ts) + 1)
+                        sl_bar_idx = j
+                        done_idx = j
+                        break
                 if not prog["tp1Hit"] and hi >= tp1:
                     prog["tp1Hit"] = True
                     lifecycle["tp1_hit_ts"] = bar_ts
@@ -1229,19 +1245,26 @@ def scan_timeframe_signals(
                     prog["status"] = "COMPLETED"
                     done_idx = j
                     break
-                if prog["tp1Hit"] and not prog["tp3Hit"] and lo <= entry_mid:
+                if prog["tp1Hit"] and not prog["tp3Hit"] and not same_as_entry and lo <= entry_mid:
                     prog["status"] = "BE_CLOSED"
                     done_idx = j
                     break
             else:
-                if not prog["tp1Hit"] and hi >= sl:
-                    prog["slHit"] = True
-                    prog["failed"] = True
-                    prog["status"] = "FAILED"
-                    lifecycle["sl_hit_ts"] = bar_ts
-                    sl_bar_idx = j
-                    done_idx = j
-                    break
+                if not prog["tp1Hit"]:
+                    if same_as_entry:
+                        sl_broken = (not is_live_bar) and (cl > sl + sl_breach_eps * 0.5)
+                    elif is_live_bar:
+                        sl_broken = (cl > sl + sl_breach_eps)
+                    else:
+                        sl_broken = (cl > sl) or (hi > sl + sl_breach_eps)
+                    if sl_broken:
+                        prog["slHit"] = True
+                        prog["failed"] = True
+                        prog["status"] = "FAILED"
+                        lifecycle["sl_hit_ts"] = max(bar_close_ts, (lifecycle["entry_hit_ts"] or given_ts) + 1)
+                        sl_bar_idx = j
+                        done_idx = j
+                        break
                 if not prog["tp1Hit"] and lo <= tp1:
                     prog["tp1Hit"] = True
                     lifecycle["tp1_hit_ts"] = bar_ts
@@ -1257,7 +1280,7 @@ def scan_timeframe_signals(
                     prog["status"] = "COMPLETED"
                     done_idx = j
                     break
-                if prog["tp1Hit"] and not prog["tp3Hit"] and hi >= entry_mid:
+                if prog["tp1Hit"] and not prog["tp3Hit"] and not same_as_entry and hi >= entry_mid:
                     prog["status"] = "BE_CLOSED"
                     done_idx = j
                     break
@@ -1488,18 +1511,18 @@ def compute_deterministic_shared_signal(
 
     all_signals = sorted(active_signals_map.values(), key=_priority_sort_key)[:18]
 
-    # Full transparent Signal History (Wins + Active + FAILED SL-Hit signals sorted newest first!)
+    # Full transparent Signal History across ALL available dates (NOT capped to 2 days / 36 items!)
     signal_history = sorted(
         date_pool_map.values(),
         key=lambda s: (-s.get("given_ts", 0), -s.get("setup_score", 0)),
-    )[:36]
+    )[:300]
 
     failed_signals = sorted(
         failed_map.values(),
         key=lambda s: (-s.get("given_ts", 0), -s.get("setup_score", 0)),
-    )[:16]
+    )[:100]
 
-    # Group ALL qualifying signals (including Wins AND Failed SL-hit signals!) date-wise
+    # Group ALL qualifying signals (including Wins AND Failed SL-hit signals!) date-wise across ALL dates
     now_utc_d = datetime.datetime.now(datetime.timezone.utc).date()
     yest_utc_d = now_utc_d - datetime.timedelta(days=1)
     grouped_dates: Dict[str, List[Dict[str, Any]]] = {}
@@ -1508,11 +1531,11 @@ def compute_deterministic_shared_signal(
         grouped_dates.setdefault(d_iso, []).append(s)
 
     signals_by_date: List[Dict[str, Any]] = []
-    for d_iso in sorted(grouped_dates.keys(), reverse=True)[:12]:
+    for d_iso in sorted(grouped_dates.keys(), reverse=True):
         d_sigs = sorted(
             grouped_dates[d_iso],
             key=lambda s: (-s.get("given_ts", 0), -s.get("tp_hits_count", 0), -s.get("setup_score", 0)),
-        )[:20]
+        )[:40]
         short_lbl = d_sigs[0].get("date_short") or d_iso
         if d_iso == now_utc_d.strftime("%Y-%m-%d"):
             d_label = f"Today ({short_lbl})"
@@ -1540,7 +1563,7 @@ def compute_deterministic_shared_signal(
             -s["setup_score"],
             -s.get("given_ts", 0),
         ),
-    )[:20]
+    )[:60]
 
     top_hit_tp_signals = [
         s for s in hit_tp_signals
